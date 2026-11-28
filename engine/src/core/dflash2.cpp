@@ -28,6 +28,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+bool path_timing() {
+    static const bool enabled = std::getenv("STRATA_TOKEN_PATH") != nullptr;
+    return enabled;
+}
+
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
@@ -63,6 +68,10 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (copy_start_) cudaEventDestroy(copy_start_);
+    if (copy_end_) cudaEventDestroy(copy_end_);
+#endif
     if (ev_a_) cudaEventDestroy(ev_a_);
     if (ev_b_) cudaEventDestroy(ev_b_);
     free_ctx_batch();
@@ -311,7 +320,13 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     for (int l = 0; l < 8; ++l)
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
     if (const char* e = std::getenv("STRATA_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
-    if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && e[0] == '1') {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_ && path_timing() &&
+        (cudaEventCreate(&copy_start_) != cudaSuccess || cudaEventCreate(&copy_end_) != cudaSuccess)) {
+        err = "cannot create NPU transfer timing events"; return false;
+    }
+#endif
+    if (const char* e = std::getenv("STRATA_DF2_TIMING"); path_timing() || (e && e[0] == '1')) {
         timing_ = true;
         cudaEventCreate(&ev_a_);
         cudaEventCreate(&ev_b_);
@@ -1092,15 +1107,37 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
 }
 
 #ifdef STRATA_HAVE_NPU_DFLASH2
+bool Dflash2Drafter::npu_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind,
+                              const char* name, std::string& err) {
+    const bool timed = copy_start_ != nullptr;
+    const auto start = timed ? Clock::now() : Clock::time_point{};
+    if (timed) cudaEventRecord(copy_start_, cs_);
+    if (cudaMemcpyAsync(dst, src, bytes, kind, cs_) != cudaSuccess) { err = std::string(name) + " transfer failed"; return false; }
+    if (timed) cudaEventRecord(copy_end_, cs_);
+    const auto queued = timed ? Clock::now() : Clock::time_point{};
+    if (kind == cudaMemcpyDeviceToHost && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string(name) + " download wait failed"; return false;
+    }
+    if (timed) {
+        const double wait = kind == cudaMemcpyDeviceToHost ? ms_since(queued) : 0;
+        float device_ms = 0;
+        if (kind == cudaMemcpyDeviceToHost) cudaEventElapsedTime(&device_ms, copy_start_, copy_end_);
+        std::fprintf(stderr, "strata path copy: %s bytes=%zu enqueue_ms=%.4f wait_ms=%.4f device_ms=%.4f\n",
+                     name, bytes, std::chrono::duration<double, std::milli>(queued-start).count(), wait, device_ms);
+    }
+    return true;
+}
+
 bool Dflash2Drafter::npu_context(const float* taps, int64_t n, int64_t pos, std::string& err) {
     const OnDevice on_device(device_);
     const size_t width = taps_.size() * N_;
     try {
         for (int64_t r = 0; r < n; r += kRows) {
             const int count = (int) std::min<int64_t>(kRows, n-r);
-            if (cudaMemcpyAsync(npu_->taps(), taps + r*width, count*width*sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-                cudaStreamSynchronize(cs_) != cudaSuccess) { err = "NPU committed taps download failed"; return false; }
+            if (!npu_copy(npu_->taps(), taps + r*width, count*width*sizeof(float), cudaMemcpyDeviceToHost, "taps", err)) return false;
+            const auto start = path_timing() ? Clock::now() : Clock::time_point{};
             npu_->commit(pos+r, count);
+            if (path_timing()) std::fprintf(stderr, "strata path npu: context_ms=%.4f\n", ms_since(start));
         }
     } catch (const std::exception& e) { err = e.what(); return false; }
     have_ctx_ = std::max(have_ctx_, pos+n);
@@ -1113,12 +1150,11 @@ bool Dflash2Drafter::npu_block(const float* taps, int count, int64_t pos, std::s
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
         embed_(d_meta_ + 24, kRows, h_, cs_);
         const size_t bytes = kRows * N_ * sizeof(float);
-        if (cudaMemcpyAsync(npu_->embeddings(), h_, bytes, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) { err = "NPU embedding download failed"; return false; }
+        if (!npu_copy(npu_->embeddings(), h_, bytes, cudaMemcpyDeviceToHost, "embeddings", err)) return false;
+        const auto start = path_timing() ? Clock::now() : Clock::time_point{};
         const float* hidden = npu_->block(pos + count);
-        if (cudaMemcpyAsync(fn_, hidden, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "NPU result upload failed"; return false;
-        }
+        if (path_timing()) std::fprintf(stderr, "strata path npu: block_ms=%.4f\n", ms_since(start));
+        if (!npu_copy(fn_, hidden, bytes, cudaMemcpyHostToDevice, "hidden", err)) return false;
         record_head(cs_);
     } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
@@ -1317,7 +1353,18 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
+    const auto finish_start = path_timing() ? Clock::now() : Clock::time_point{};
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (path_timing()) {
+        const double wait_ms = ms_since(finish_start);
+        float stream_ms = 0, upload_ms = 0;
+        cudaEventElapsedTime(&stream_ms, ev_a_, ev_b_);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+        if (npu_) cudaEventElapsedTime(&upload_ms, copy_start_, copy_end_);
+#endif
+        std::fprintf(stderr, "strata path draft: wall_ms=%.4f finish_wait_ms=%.4f stream_span_ms=%.4f upload_device_ms=%.4f\n",
+                     ms_since(t0), wait_ms, stream_ms, upload_ms);
+    }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;

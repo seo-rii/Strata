@@ -21806,7 +21806,11 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            static const bool token_path = std::getenv("STRATA_TOKEN_PATH") != nullptr;
+            if (token_path) std::fprintf(stderr, "strata path begin\n");
             const Clock::time_point d0 = Clock::now();
+            auto last_emit = d0;
+            int64_t last_produced = produced_n;
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -23011,6 +23015,9 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 tr("window", p, T);
+                const double fill0 = token_path ? src.file_ms() : 0;
+                const uint64_t bytes0 = token_path ? src.file_read_bytes() : 0;
+                const double fetch0 = drive.d.ms_cold_wait;
                 const Clock::time_point tw0 = Clock::now();
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
@@ -23156,6 +23163,15 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
+                if (token_path) {
+                    auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
+                    std::fprintf(stderr, "strata path window: rows=%d emit=%lld gap_ms=%.3f verify_ms=%.3f commit_emit_ms=%.3f "
+                                 "expert_wait_ms=%.3f file_work_ms=%.3f file_bytes=%llu\n", T, (long long)(produced_n-last_produced),
+                                 ms(tw2-last_emit), ms(tw1-tw0), ms(tw2-tw1), drive.d.ms_cold_wait-fetch0, src.file_ms()-fill0,
+                                 (unsigned long long)(src.file_read_bytes()-bytes0));
+                    last_emit = tw2;
+                    last_produced = produced_n;
+                }
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
@@ -23258,6 +23274,7 @@ int main(int argc, char** argv) {
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
+            if (token_path) std::fprintf(stderr, "strata path end: decode_ms=%.3f\n", decode_ms);
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
                 const int w = req_df2 ? 1 : 0;

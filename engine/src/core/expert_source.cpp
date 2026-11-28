@@ -5846,7 +5846,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
                 miss.push_back(ids[i]);
         if (d.cold_mode == 0) {
+            static const bool time_reads = std::getenv("STRATA_TOKEN_PATH") != nullptr;
+            const auto start = time_reads ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
+            if (time_reads) d.ms_cold_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
         } else {
             mstate.assign(miss.size(), 0);
             const auto r0 = std::chrono::steady_clock::now();

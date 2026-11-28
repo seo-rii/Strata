@@ -178,6 +178,8 @@ private:
     std::string npu_model_;
     int64_t npu_max_context_ = 0;
     std::unique_ptr<draft::NpuDflash2> npu_;
+    cudaEvent_t copy_start_ = nullptr, copy_end_ = nullptr;
+    bool npu_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, const char* name, std::string& err);
     bool npu_context(const float* taps, int64_t n, int64_t pos, std::string& err);
     bool npu_block(const float* taps, int count, int64_t pos, std::string& err);
     bool npu_mode() const { return npu_ != nullptr; }
