@@ -1,16 +1,19 @@
 """Offline DFlash2 acceptance on OUR quantized target: walks each prompt's dumped sequence the way the speculative loop would
 (anchor, draft block, accept the leading matches of the drafted path against the engine's own greedy tokens, move on)."""
-import json, sys, time
+import argparse, json, time
 from pathlib import Path
 import numpy as np
 import torch
-sys.path.insert(0, r"C:\dflash2-work")
 import dflash2_ref as R
 
-W = Path(r"C:\dflash2-work")
-names = sys.argv[1].split(",")
-blocks = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [4, 8]
-threads = int(sys.argv[3]) if len(sys.argv) > 3 else 6
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("names", help="comma-separated prompt names")
+parser.add_argument("blocks", nargs="?", default="4,8")
+parser.add_argument("threads", nargs="?", type=int, default=6)
+parser.add_argument("--work-dir", type=Path, default=Path.cwd(), help="weights, taps and prompt records")
+args = parser.parse_args()
+W, names = args.work_dir, args.names.split(",")
+blocks, threads = [int(x) for x in args.blocks.split(",")], args.threads
 
 t0 = time.time()
 embed = R.load_dequant(str(W / "embd_iq4xs.bin"), 248320, 2560, R.gguf.GGMLQuantizationType.IQ4_XS)

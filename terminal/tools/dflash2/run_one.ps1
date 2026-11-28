@@ -2,8 +2,8 @@
 # usage: run_one.ps1 -Mode gen|genf|genfm|tap|tcycle -Name <prompt> [-MaxNew N] [-Cycle 1,2,...]
 param([string]$Mode, [string]$Name, [int]$MaxNew = 900, [string]$Cycle = "", [string]$Exe = "strata-hook.exe", [string]$Tag = "", [string]$Extra = "")
 $ErrorActionPreference = "Continue"
-$W = "C:\strata-test\dflash2"
-$D = "C:\Users\Administrator\Documents\Strata"
+$W = $PSScriptRoot
+$D = if ($env:STRATA_DF2_DATA_DIR) { $env:STRATA_DF2_DATA_DIR } else { Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Strata" }
 $OWN = "C:\Users\Administrator\AppData\Local\Strata\terminal\0.1.46.1"
 $env:LOCALAPPDATA = "C:\strata-test\la"
 $env:APPDATA = "C:\strata-test\la"

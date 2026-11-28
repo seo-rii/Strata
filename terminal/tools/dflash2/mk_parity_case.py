@@ -1,5 +1,6 @@
 """Builds the input of src/core/dflash2_parity.cpp and the torch reference answer.
 
+    python mk_parity_case.py --pack <drafter.pack> <out.bin> [n_ctx=2300] [vp=20000] [seed=1]
     python mk_parity_case.py <drafter.safetensors> <drafter_config.json> <out.bin> [n_ctx=2300] [vp=20000] [seed=1]
 
 The case: n_ctx random tap rows (positions 0 .. n_ctx-1), an anchor token at position n_ctx, a head of `vp` random rows (Q8_0, the draft vocabulary
@@ -54,20 +55,31 @@ def main():
     head = (rng.standard_normal((vp, H)) * 0.05).astype(np.float32)
     head_blob, head_dq = quant_q8_0(head)
     embed = Embed({anchor: torch.from_numpy(emb[0]), mask_id: torch.from_numpy(emb[1])})
-    d = R.Drafter(st, cfgp, embed, torch.from_numpy(head_dq), threads=6)
+    if st == "--pack":
+        from compare_npu import TraceReference
+        from export_npu import Pack
+        torch.set_num_threads(4)
+        pack = Pack(Path(cfgp))
+        d = TraceReference(pack)
+        projection = torch.from_numpy(pack.weight("candidate_selector.hidden_projection.weight", "<f4"))
+        def codebook(name, ids):
+            return torch.from_numpy(pack.weight("candidate_selector." + name + "_codebook", "<f4", indices=ids))
+    else:
+        d = R.Drafter(st, cfgp, embed, torch.from_numpy(head_dq), threads=6)
+        projection = d.w["candidate_selector.hidden_projection.weight"]
+        def codebook(name, ids):
+            return d.w["candidate_selector." + name + "_codebook"][ids].float()
     d.set_context(torch.from_numpy(taps))
-    path, _ = d.draft(n_ctx, anchor, 8)           # runs the forward; the tail below redoes the selector with the token map
-    fn = d.last_all.clone()                       # [8][H]
+    fn = d.block_hidden(n_ctx, embed[[anchor] + [mask_id] * 7])
     out_rows = fn[1:]
     logits = out_rows @ torch.from_numpy(head_dq).T
     unary, idx = torch.topk(logits, 16, dim=-1)
     cand = torch.from_numpy(dvocab.astype(np.int64))[idx]
-    hp = out_rows @ d.w["candidate_selector.hidden_projection.weight"].T
-    A, B = d.w["candidate_selector.predecessor_codebook"], d.w["candidate_selector.successor_codebook"]
+    hp = out_rows @ projection.T
     pred = anchor
     toks, probs = [], []
     for i in range(7):
-        sc = unary[i] + (B[cand[i]].float() @ (A[pred].float() * hp[i]))
+        sc = unary[i] + (codebook("successor", cand[i]) @ (codebook("predecessor", [pred])[0] * hp[i]))
         j = int(torch.argmax(sc))
         probs.append(float(torch.softmax(sc, dim=-1)[j]))
         pred = int(cand[i][j])

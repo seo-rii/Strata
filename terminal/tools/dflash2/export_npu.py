@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import struct
+from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,8 +15,9 @@ import numpy as np
 
 
 class Pack:
-    def __init__(self, path):
+    def __init__(self, path, precision="fp16"):
         self.path = path
+        self.precision = precision
         self.tensors = {}
         self.cfg = {}
         with path.open("rb") as f:
@@ -36,11 +38,29 @@ class Pack:
         if any(self.cfg.get(k) != v for k, v in expected.items()):
             raise ValueError("unsupported DFlash2 geometry")
 
-    def weight(self, name):
+    def q4_blocks(self, name):
+        dtype, rows, cols, offset, size = self.tensors[name]
+        if dtype != "q4_0":
+            raise ValueError("--weights int4 requires a Q4_0 backbone pack")
+        blocks = np.memmap(self.path, mode="r", dtype="u1", offset=self.base + offset, shape=(size,)).reshape(rows, cols // 32, 18)
+        scales = blocks[..., :2].copy().view("<f2")
+        codes = np.concatenate((blocks[..., 2:] & 15, blocks[..., 2:] >> 4), axis=-1) ^ 8
+        # IR i4 packs adjacent signed elements in low/high nibble order.
+        packed = codes[..., ::2] | (codes[..., 1::2] << 4)
+        return (rows, cols // 32, 32), packed, scales
+
+    def weight(self, name, precision="<f2", indices=None):
         dtype, rows, cols, offset, size = self.tensors[name]
         raw = np.memmap(self.path, mode="r", dtype="u1", offset=self.base + offset, shape=(size,))
+        if indices is not None:
+            indices = np.asarray(indices).reshape(-1)
+            raw = raw.reshape(rows, -1)[indices].reshape(-1)
+            rows = indices.size
         if dtype == "f32":
-            return raw.view("<f4").reshape(rows, cols).astype("<f2")
+            return raw.view("<f4").reshape(rows, cols).astype(precision)
+        if dtype == "bf16":
+            bits = raw.view("<u2").astype("<u4") << 16
+            return bits.view("<f4").reshape(rows, cols).astype(precision)
         width = {"q4_0": 18, "q8_0": 34}[dtype]
         blocks = raw.reshape(-1, width)
         scale = blocks[:, :2].copy().view("<f2")
@@ -49,7 +69,7 @@ class Pack:
             q = np.concatenate((q & 15, q >> 4), axis=1).astype("i1") - 8
         else:
             q = q.view("i1")
-        return (q * scale).reshape(rows, cols)
+        return (q * scale.astype(precision)).reshape(rows, cols)
 
 
 @dataclass
@@ -70,7 +90,7 @@ class IR:
 
     def port(self, parent, index, shape, dtype):
         port = ET.SubElement(parent, "port", id=str(index),
-                             precision={"f16": "FP16", "f32": "FP32", "i64": "I64"}[dtype])
+                             precision={"f16": "FP16", "f32": "FP32", "i64": "I64", "i4": "I4"}[dtype])
         for dim in shape:
             ET.SubElement(port, "dim").text = str(dim)
         return port
@@ -148,7 +168,17 @@ class Backbone:
         self.sin = ir.param("sine", (8, 1, 128))
 
     def linear(self, x, name, divisor=1):
-        w = self.pack.weight(name + ".weight")
+        name += ".weight"
+        if self.pack.precision == "int4":
+            shape, data, scales = self.pack.q4_blocks(name)
+            g = self.g
+            offset = g.weights.tell()
+            g.weights.write(data.tobytes())
+            packed = g.op("Const", [], shape, {"element_type": "i4", "shape": ",".join(map(str, shape)),
+                                               "offset": offset, "size": data.nbytes}, dtype="i4")
+            w = g.binary("Multiply", g.cast(packed, "f16"), g.const(scales / np.float16(divisor)))
+            return g.mm(x, g.view(w, shape[0], shape[1]*shape[2]), transpose=True)
+        w = self.pack.weight(name)
         if divisor != 1:
             w = w / np.float16(divisor)
         return self.g.mm(x, self.g.const(w), transpose=True)
@@ -161,10 +191,12 @@ class Backbone:
         shape = (*x.shape[:-1], 1)
         attrs = {"keep_dims": "true"}
         peak = g.op("ReduceMax", [g.op("Abs", [x], x.shape), axes], shape, attrs)
-        floor = g.const(float(self.pack.cfg["eps"]) ** 0.5 / scale)
-        peak = g.binary("Maximum", peak, floor)
+        floor = float(self.pack.cfg["eps"]) ** 0.5
+        # NPU FP16 flushes denormals. Neither the lower bound nor the numerator
+        # used for the scaled epsilon may disappear for a zero or tiny row.
+        peak = g.binary("Maximum", peak, g.const(max(np.finfo(np.float16).tiny, floor / scale)))
         unit = g.binary("Divide", x, peak)
-        eps = g.binary("Divide", floor, peak)
+        eps = g.binary("Multiply", g.binary("Divide", g.const(1 / scale), peak), g.const(floor))
         mean = g.op("ReduceMean", [g.binary("Multiply", unit, unit), axes], shape, attrs)
         var = g.binary("Add", mean, g.binary("Multiply", eps, eps))
         rms = g.binary("Divide", unit, g.op("Sqrt", [var], shape))
@@ -209,6 +241,7 @@ class Backbone:
         # The trained dynamic convolutions can grow residuals above 1e6. Carry
         # the residual in units of 256, folding that exact factor into the two
         # residual branches. Only the first graph consumes unscaled embeddings.
+        attn_input = self.norm(x, p + "input_layernorm", 1 if layer == 0 else 256)
         if layer == 0:
             x = g.binary("Multiply", x, g.const(1 / 256))
         mask = g.param("mask", (1, 1, 8, 2072))
@@ -217,7 +250,7 @@ class Backbone:
             dyn = g.view(self.linear(x, p + name + ".kernel_projection"), 8, 4, 160)
             base = self.pack.weight(p + name + ".base_kernel")
             return self.convolution(x, dyn, base, 0), dyn, base
-        a, dyn, base = prepare(self.norm(x, p + "input_layernorm", 256), "attention_conv")
+        a, dyn, base = prepare(attn_input, "attention_conv")
         att = p + "self_attn."
         q = self.rope(self.norm(g.view(self.linear(a, att + "q_proj"), 8, 32, 128), att + "q_norm"))
         k = self.rope(self.norm(g.view(self.linear(a, att + "k_proj"), 8, 8, 128), att + "k_norm"))
@@ -241,17 +274,30 @@ class Backbone:
         g.result(g.cast(x, "f32", "next_hidden"), "output")
 
 
-def export(pack_path, directory):
-    pack = Pack(pack_path)
-    directory.mkdir(parents=True, exist_ok=True)
+def export(pack_path, directory, precision="fp16"):
+    pack = Pack(pack_path, precision)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if directory.exists():
+        raise FileExistsError(f"choose a new export directory: {directory}")
+    with TemporaryDirectory(dir=directory.parent) as temporary:
+        staged = Path(temporary) / "graphs"
+        staged.mkdir()
+        write_graphs(pack, pack_path, staged, precision)
+        staged.rename(directory)
+
+
+def write_graphs(pack, pack_path, directory, precision):
     for index in range(-1, 5):
         path = directory / ("context" if index < 0 else f"layer{index}")
         with path.with_suffix(".bin").open("wb") as weights:
             graph = Backbone(IR(path, weights), pack)
-            graph.context() if index < 0 else graph.block(index)
+            if index < 0:
+                graph.context()
+            else:
+                graph.block(index)
     with pack_path.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    (directory / "manifest.json").write_text(json.dumps(dict(format=1, pack_sha256=digest,
+    (directory / "manifest.json").write_text(json.dumps(dict(format=1, pack_sha256=digest, weights=precision,
         ring=2064, layers=5, block=8, rope_theta=float(pack.cfg["rope_theta"])), indent=2) + "\n")
 
 
@@ -259,6 +305,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--weights", choices=("fp16", "int4"), default="fp16")
     args = parser.parse_args()
-    export(args.pack, args.directory)
+    export(args.pack, args.directory, args.weights)
 

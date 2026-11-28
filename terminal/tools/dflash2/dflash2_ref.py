@@ -74,12 +74,13 @@ class Drafter:
         return emb.cos(), emb.sin()
 
     # ---- context: fc + hidden_norm over the tapped features, then every layer's K (norm + rope) and V
-    def set_context(self, feats):
-        """feats: [n, taps*H] float32, row j = the features of position j."""
+    def set_context(self, feats, positions=None):
+        """Projected context uses absolute positions in ascending order (dense by default)."""
         w = self.w
         h = rms(feats @ w["fc.weight"].T, w["hidden_norm.weight"], self.eps)
         n = h.shape[0]
-        cos, sin = self.cos_sin(torch.arange(n))
+        self.context_positions = torch.arange(n) if positions is None else positions
+        cos, sin = self.cos_sin(self.context_positions)
         self.Kc, self.Vc = [], []
         for l in range(self.L):
             p = "layers.%d.self_attn." % l
@@ -112,16 +113,16 @@ class Drafter:
     def finish(self, x, dyn, p):
         return self.conv(x, dyn, self.w[p + "base_kernel"][1])
 
-    # ---- one block: anchor token at position s (s >= 1), block size b; returns the drafted path (b-1 tokens), the candidate lists
-    def draft(self, s, anchor, b, greedy=True):
+    def block_hidden(self, s, h):
+        """Normalized backbone rows from eight embeddings and committed context."""
         w = self.w
         H, NH, NKV, HD = self.H, self.NH, self.NKV, self.HD
-        ids = torch.tensor([anchor] + [self.mask_id] * (b - 1))
-        h = self.embed[ids]                                  # [b, H]
+        b = len(h)
         pos = torch.arange(s, s + b)
         cos, sin = self.cos_sin(pos)
         # keys: context positions max(0, s-win+1) .. s-1 (a block row i sees ctx j when s+i-j < win), then the block
         lo = max(0, s - self.win + 1)
+        start, end = torch.searchsorted(self.context_positions, torch.tensor([lo, s])).tolist()
         for l in range(self.L):
             p = "layers.%d." % l
             r = h
@@ -133,12 +134,11 @@ class Drafter:
             vn = (x @ w[p + "self_attn.v_proj.weight"].T).view(b, NKV, HD)
             q = q * cos[:, None, :] + rotate_half(q) * sin[:, None, :]
             kn = kn * cos[:, None, :] + rotate_half(kn) * sin[:, None, :]
-            Kc = self.Kc[l][:, lo:s, :]                      # [NKV, c, HD]
-            Vc = self.Vc[l][:, lo:s, :]
+            Kc = self.Kc[l][:, start:end, :]                      # [NKV, c, HD]
+            Vc = self.Vc[l][:, start:end, :]
             K = torch.cat([Kc, kn.permute(1, 0, 2)], dim=1)  # [NKV, c+b, HD]
             V = torch.cat([Vc, vn.permute(1, 0, 2)], dim=1)
-            c = Kc.shape[1]
-            kpos = torch.cat([torch.arange(lo, s), pos])
+            kpos = torch.cat([self.context_positions[start:end], pos])
             vis = (pos[:, None] - kpos[None, :]).abs() < self.win          # [b, c+b]
             rep = NH // NKV
             Kx = K.repeat_interleave(rep, dim=0)             # [NH, c+b, HD]
@@ -156,7 +156,14 @@ class Drafter:
             m = (F.silu(x @ w[p + "mlp.gate_proj.weight"].T) * (x @ w[p + "mlp.up_proj.weight"].T)) @ w[p + "mlp.down_proj.weight"].T
             m = self.finish(m, mdyn, p + "mlp_conv.")
             h = r + m
-        self.last_all = rms(h, w["norm.weight"], self.eps)
+        return rms(h, w["norm.weight"], self.eps)
+
+    # ---- one block: anchor token at position s (s >= 1), block size b; returns the drafted path (b-1 tokens), the candidate lists
+    def draft(self, s, anchor, b, greedy=True):
+        w = self.w
+        ids = torch.tensor([anchor] + [self.mask_id] * (b - 1))
+        h = self.embed[ids]                                  # [b, H]
+        self.last_all = self.block_hidden(s, h)
         out = self.last_all[1:]                              # rows 1..b-1
         if self.fast_head:
             # candidates from a bf16 pass over the table (7x faster on this CPU), then the exact fp32 logits of the 32 best decide the top 16

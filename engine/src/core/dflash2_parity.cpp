@@ -1,6 +1,6 @@
 // src/core/dflash2_parity.cpp - the engine's DFlash2 drafter against the torch port, on a synthetic case (GPU, no model).
 //
-//     dflash2_parity <pack> <case.bin> [rounds]
+//     dflash2_parity <pack> <case.bin> [rounds] [npu-ir-dir]
 //
 // case.bin comes from tools/dflash2/mk_parity_case.py: n_ctx random tap rows, an anchor, a random Q8_0 head over a draft-vocabulary subset, the
 // target embedding rows of the anchor and the mask token, and the torch answer (tokens, probabilities, the 8 final normalized rows).  The engine's
@@ -20,7 +20,7 @@
 using strata::core::Dflash2Drafter;
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: dflash2_parity <pack> <case.bin> [rounds]\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: dflash2_parity <pack> <case.bin> [rounds] [npu-ir-dir]\n"); return 2; }
     const int rounds = argc > 3 ? std::atoi(argv[3]) : 20;
     std::FILE* f = std::fopen(argv[2], "rb");
     if (!f) { std::fprintf(stderr, "cannot open %s\n", argv[2]); return 2; }
@@ -41,6 +41,14 @@ int main(int argc, char** argv) {
 
     std::string err;
     Dflash2Drafter d;
+    if (argc > 4) {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+        d.set_npu_model(argv[4]);
+#else
+        std::fprintf(stderr, "build with STRATA_ENABLE_NPU_DRAFTER to replay on the NPU\n");
+        return 2;
+#endif
+    }
     if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     float *d_taps = nullptr, *d_emb = nullptr;
     uint8_t* d_head = nullptr;
@@ -64,7 +72,7 @@ int main(int argc, char** argv) {
     const float* last = d_taps + (size_t) (n_ctx - 1) * tapn;
     if (!d.draft(last, 1, n_ctx - 1, anchor, drafts, probs, err)) { std::fprintf(stderr, "draft: %s\n", err.c_str()); return 1; }
     std::vector<float> rows;
-    d.debug_rows(rows, err);
+    if (!d.debug_rows(rows, err)) { std::fprintf(stderr, "rows: %s\n", err.c_str()); return 1; }
     int bad = 0;
     double min_cos = 1.0;
     for (int r = 0; r < 8; ++r) {
@@ -74,6 +82,7 @@ int main(int argc, char** argv) {
             dot += a * b; na += a * a; nb += b * b;
         }
         const double cs = dot / std::sqrt(na * nb + 1e-30);
+        if (!std::isfinite(cs)) ++bad;
         min_cos = std::min(min_cos, cs);
         std::printf("row %d: cos %.5f  norm ratio %.4f\n", r, cs, std::sqrt(na / (nb + 1e-30)));
     }
