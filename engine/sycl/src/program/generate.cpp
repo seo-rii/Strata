@@ -785,7 +785,7 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (Qwen3.8-Flash-Next, the Q4_0 pack of tools/dflash2_pack.py --q4_0): the DFlash2 block drafter drafts; no MTP layer is
     /// loaded with it (--draft-fallback none, the only mode of this build; --mtp DIR still names DIR/draft_vocab.bin).  --draft-conf P ends the window where the
     /// product of the selector's probabilities falls below P; --draft-cap N caps the window.
-    std::string draft, draft_model, draft_fallback = "none";
+    std::string draft, draft_model, draft_fallback = "none", draft_device = "gpu", draft_offload = "backbone", draft_npu_model;
     double draft_conf = 0.6;   ///< Arc default 0.6 (A750 serve sweeps: 0.35 was the clear loser, 0.6 ties MTP); --draft-conf P changes it, 0 = the window of --spec-min-p
     int draft_cap = 0;
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
@@ -2115,6 +2115,9 @@ int main(int argc, char **argv) try {
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--draft") o.draft = next("--draft");
+        else if (a == "--draft-device") o.draft_device = next("--draft-device");
+        else if (a == "--draft-npu-model") o.draft_npu_model = next("--draft-npu-model");
+        else if (a == "--draft-offload") o.draft_offload = next("--draft-offload");
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
@@ -2675,6 +2678,21 @@ int main(int argc, char **argv) try {
             o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
             std::fprintf(stderr, "strata generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
                                  "--yarn-orig-ctx 0 = default, the rest positive)\n");
+            return 2;
+        }
+    }
+    if ((o.draft_device != "gpu" && o.draft_device != "npu") || o.draft_offload != "backbone" ||
+        (o.draft_device == "npu") != !o.draft_npu_model.empty()) {
+        std::fprintf(stderr, "use --draft-device npu --draft-npu-model DIR --draft-offload backbone, or --draft-device gpu\n");
+        return 2;
+    }
+    if (o.draft_device == "npu") {
+#ifndef STRATA_HAVE_NPU_DFLASH2
+        std::fprintf(stderr, "this engine was built without Intel NPU drafting\n");
+        return 2;
+#endif
+        if (o.draft != "dflash2" || o.batch > 1 || (!o.greedy && o.temperature > 0) || o.draft_fallback == "mtp") {
+            std::fprintf(stderr, "Intel NPU needs explicit DFlash2, a single request, greedy decoding and no MTP fallback\n");
             return 2;
         }
     }
@@ -4559,12 +4577,16 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: --draft dflash2 is for one card and one request at a time (not --batch, --pipeline-windows or a layer split) in this build\n");
             return 2;
         }
+#ifdef STRATA_HAVE_NPU_DFLASH2
+        df2.set_npu_model(o.draft_npu_model);
+#endif
         if (!df2.load(o.draft_model, 0, err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
                          err.c_str(), vram_free_note().c_str());
             return 1;
         }
         use_df2 = true;
+        if (o.draft_device == "npu") std::fprintf(stderr, "strata dflash2: NPU backbone + GPU head/selector\n");
     }
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
@@ -10612,6 +10634,10 @@ int main(int argc, char **argv) try {
                     }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
+            }
+            if (o.draft_device == "npu" && req_temperature > 0) {
+                std::printf("ERR Intel NPU drafting supports greedy requests (temperature=0)\n");
+                continue;
             }
             std::string emb_path;
             if (geni && endp != nullptr) {

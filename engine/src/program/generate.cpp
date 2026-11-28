@@ -1183,7 +1183,7 @@ struct Options {
     std::string mtp_draft_vocab;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
-    std::string draft, draft_model;
+    std::string draft, draft_model, draft_npu_model, draft_device = "gpu", draft_offload = "backbone";
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -1358,6 +1358,9 @@ void usage() {
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "                       (head/all need the draft head's subset: --mtp-draft-vocab / rt/draft_vocab.bin)\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --draft-device gpu|npu  DFlash2 backbone device (default gpu)\n"
+                 "  --draft-npu-model DIR   Intel NPU IR exported from --draft-model (-DSTRATA_ENABLE_NPU_DRAFTER=ON)\n"
+                 "  --draft-offload backbone   keep the head and selector on the GPU\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
@@ -4151,6 +4154,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
+        else if (a == "--draft-device") o.draft_device = next("--draft-device");
+        else if (a == "--draft-npu-model") o.draft_npu_model = next("--draft-npu-model");
+        else if (a == "--draft-offload") o.draft_offload = next("--draft-offload");
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
@@ -5261,6 +5267,21 @@ int main(int argc, char** argv) {
             o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
             std::fprintf(stderr, "strata generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
                                  "--yarn-orig-ctx 0 = default, the rest positive)\n");
+            return 2;
+        }
+    }
+    if ((o.draft_device != "gpu" && o.draft_device != "npu") || o.draft_offload != "backbone" ||
+        (o.draft_device == "npu") != !o.draft_npu_model.empty()) {
+        std::fprintf(stderr, "use --draft-device npu --draft-npu-model DIR --draft-offload backbone, or --draft-device gpu\n");
+        return 2;
+    }
+    if (o.draft_device == "npu") {
+#ifndef STRATA_HAVE_NPU_DFLASH2
+        std::fprintf(stderr, "this engine was built without Intel NPU drafting\n");
+        return 2;
+#endif
+        if (o.draft != "dflash2" || o.draft_auto || o.batch > 1 || (!o.greedy && o.temperature > 0) || o.draft_fallback == "mtp") {
+            std::fprintf(stderr, "Intel NPU needs explicit DFlash2, a single request, greedy decoding and no MTP fallback\n");
             return 2;
         }
     }
@@ -6493,6 +6514,9 @@ int main(int argc, char** argv) {
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
     // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
     // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
+    if (o.draft_device == "npu" && multi_gpu) {
+        std::fprintf(stderr, "Intel NPU drafting supports a single target GPU\n"); return 2;
+    }
     bool df2_solo = false;
     std::string df2_vocab_file;
     auto df2_vocab_path = [&]() -> std::string {   // the draft vocabulary file DFlash2 binds its head from
@@ -8271,8 +8295,12 @@ int main(int argc, char** argv) {
                               : o.pipeline_windows > 0 ? "it does not run beside --pipeline-windows (the MTP's speculative next window has no DFlash2 counterpart); --pipeline-windows 0"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+                df2.set_npu_model(o.draft_npu_model);
+#endif
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    if (o.draft_device == "npu") std::fprintf(stderr, "strata dflash2: NPU backbone + GPU head/selector\n");
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -18941,6 +18969,10 @@ int main(int argc, char** argv) {
                 }
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+            if (o.draft_device == "npu" && req_temperature > 0) {
+                std::printf("ERR Intel NPU drafting supports greedy requests (temperature=0)\n");
+                continue;
+            }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;

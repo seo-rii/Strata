@@ -124,6 +124,17 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         return false;
     }
     if (cs_ == nullptr) cs_ = dpct::get_current_device().create_queue(true);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (!npu_model_.empty()) {
+        try { npu_ = std::make_unique<draft::NpuDflash2>(npu_model_, path); }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [](const Tensor& t) {
+            return t.name.rfind("candidate_selector.", 0) != 0;
+        }), tensors_.end());
+        total = 0;
+        for (const auto& t : tensors_) total = ((total + 255) & ~uint64_t{255}) + t.bytes;
+    }
+#endif
     blob_ = sycl::malloc_device<uint8_t>(total, *cs_);
     if (blob_ == nullptr) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
@@ -133,13 +144,18 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     uint8_t* tmp = sycl::malloc_device<uint8_t>(max_bytes, *cs_);
     if (tmp == nullptr) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; sycl::queue* q; ~TmpFree() { sycl::free(p, *q); } } tmp_free{tmp, cs_};
-    for (const Tensor& t : tensors_) {
+    uint64_t compact_offset = 0;
+    for (Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
 #else
         fseeko(f, data_off + (off_t) t.off, SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (npu_mode()) {
+            t.off = (compact_offset + 255) & ~uint64_t{255};
+            compact_offset = t.off + t.bytes;
+        }
         if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {
             // The pack with the selector as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py CONVERTED_NAME) is for engines that print
             // "selector codebooks: Q4_0 rows" (CUDA, HIP, Metal). This build's select kernel reads bf16 rows only, so it says so instead of reading garbage; the app
@@ -181,6 +197,12 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     const size_t B = kRows;
     const size_t rb_cap = (size_t) kRing + kRows;
     auto carve = [&]() {
+        if (npu_mode()) {
+            return dev(&d_meta_, (size_t) kMetaInts + kTableFloats) && dev(&d_out_, 64) &&
+                dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xqp_, N_*B + 4096) && dev(&xdp_, N_/32*B + 64) &&
+                dev(&h_, B*N_) && dev(&fn_, B*N_) && dev(&topval_, kDrafts*16) && dev(&toptok_, kDrafts*16) &&
+                dev(&hsel_, kDrafts*rank_) && dev(&topscratch_, (size_t) kDrafts*kernels::kDf2TopBlocks*kernels::kDf2TopK*2);
+        }
         bool ok = dev(&d_meta_, (size_t) kMetaInts + kTableFloats) && dev(&d_out_, 64) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
               dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) &&
               dev(&fcy_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
@@ -200,13 +222,14 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     slab_bytes = 0;
     const bool ok = carve();
     vram_ += slab_total;
-    rb_bytes_ = rb_cap * (2560 + 80 * sizeof(float) + sizeof(int32_t));
+    rb_bytes_ = npu_mode() ? 0 : rb_cap * (2560 + 80 * sizeof(float) + sizeof(int32_t));
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     h_meta_ = (int32_t*) strata::host_malloc_polled(kMetaBytes, *cs_);
     h_out_ = (int32_t*) strata::host_malloc_polled(64 * 4, *cs_);
     if (h_meta_ == nullptr || h_out_ == nullptr) { err = "dflash2: host staging"; return false; }
     std::memset(h_meta_, 0, kMetaBytes);
     std::memset(h_out_, 0, 64 * 4);
+    if (npu_mode()) { log_on_ = false; return true; }
     rt_ctx_ = reinterpret_cast<float*>(d_meta_ + kMetaInts);
     rt_blk_ = rt_ctx_ + B * 128;
     cs_->memset(d_meta_, 0, kMetaBytes);
@@ -470,6 +493,7 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) try {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
+    if (npu_mode()) return true;
     for (int n = 1; n <= kRows; ++n)
         if (!capture(n, taps, err)) return false;
     cs_->wait();
@@ -536,6 +560,9 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const {
 }
 
 void Dflash2Drafter::reset() {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) npu_->rewind(0);
+#endif
     have_ctx_ = 0;
     cur_ = Lineage{};
     stash_.clear();
@@ -650,6 +677,16 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         while (l < lim && h[(size_t) l] == ids[l]) ++l;
         return l;
     };
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) {
+        const auto keep = lcp_of(cur_.hist);
+        npu_->rewind(keep);
+        have_ctx_ = ring_hi_ = keep;
+        cur_.hist.assign(ids, ids + resume);
+        if (cold) *cold = keep < resume;
+        return true;
+    }
+#endif
     if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
         const int64_t lcp = lcp_of(cur_.hist);
         const bool stale = ring_hi_ > lcp && lcp < resume;
@@ -725,6 +762,7 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
 }
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) try {
+    if (npu_mode()) { err = "use strata-npu-replay to inspect the NPU ring"; return false; }
     const OnDevice on_device(device_);
     const size_t per = (size_t) kRing * NKV_ * HD_;
     kv.resize((size_t) L_ * 2 * per);
@@ -747,6 +785,13 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     const int tap_n = (int) taps_.size() * N_;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+        if (npu_) {
+            cs_->memcpy(npu_->taps(), taps + r0*tap_n, (size_t) m*tap_n*sizeof(float)).wait_and_throw();
+            npu_->commit(pos0+r0, m);
+            continue;
+        }
+#endif
         stage(m, pos0 + r0, 0, pos0 + r0 + m, 0);
         log_stage(pos0 + r0, m);
         if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, err)) return false;
@@ -768,13 +813,23 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-    if (!exec_[n_new]) {
+    if (!npu_mode() && !exec_[n_new]) {
         if (!capture(n_new, taps, err)) return false;
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
     stage(n_new, pos0, kRows, s, anchor);
     log_stage(pos0, n_new);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) {
+        if (!context(taps, n_new, pos0, err)) return false;
+        const size_t bytes = kRows*N_*sizeof(float);
+        embed_(d_meta_+24, kRows, h_, cs_);
+        cs_->memcpy(npu_->embeddings(), h_, bytes).wait_and_throw();
+        cs_->memcpy(fn_, npu_->block(s), bytes);
+        record_head();
+    } else
+#endif
     cs_->ext_oneapi_graph(*exec_[n_new]);
     cs_->memcpy(h_out_, d_out_, 64 * 4);
     log_fetch(n_new);

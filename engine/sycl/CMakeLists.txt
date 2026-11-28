@@ -300,6 +300,13 @@ add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
 target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
+option(STRATA_ENABLE_NPU_DRAFTER "Intel Level Zero DFlash2 backbone" OFF)
+if(STRATA_ENABLE_NPU_DRAFTER)
+  include(${STRATA_ROOT}/cmake/strata_npu.cmake)
+  strata_add_npu("${STRATA_ROOT}")
+  target_compile_definitions(strata_engine PUBLIC STRATA_HAVE_NPU_DFLASH2=1)
+  target_link_libraries(strata_engine PUBLIC strata_dflash2_npu)
+endif()
 
 # cuBLAS -> oneMKL through dpct::blas (needs the MKL SYCL BLAS domain)
 strata_resolve(_prefill src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)

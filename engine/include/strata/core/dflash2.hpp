@@ -20,6 +20,9 @@
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
+#ifdef STRATA_HAVE_NPU_DFLASH2
+#include "strata/draft/npu_dflash2.hpp"
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -46,6 +49,9 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    void set_npu_model(const std::string& dir) { npu_model_ = dir; }
+#endif
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers (about 0.8 GB).
     bool load(const std::string& pack_path, int device, std::string& err);
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
@@ -165,6 +171,15 @@ public:
     int64_t rounds = 0;
 
 private:
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    std::string npu_model_;
+    std::unique_ptr<draft::NpuDflash2> npu_;
+    bool npu_context(const float* taps, int64_t n, int64_t pos, std::string& err);
+    bool npu_block(const float* taps, int count, int64_t pos, std::string& err);
+    bool npu_mode() const { return npu_ != nullptr; }
+#else
+    bool npu_mode() const { return false; }
+#endif
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }

@@ -5,6 +5,9 @@
 //     positions, the anchor and the rope tables (computed on the host: a device FP64 kernel slows every later kernel on an Arc Alchemist) with one memcpy
 //     before the graph and takes the 7 picks back with one memcpy after it (a kernel that touches the engine's uncached host memory does the same).
 #pragma once
+#ifdef STRATA_HAVE_NPU_DFLASH2
+#include "strata/draft/npu_dflash2.hpp"
+#endif
 
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -35,6 +38,9 @@ public:
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
     /// Reads the pack (tools/dflash2_pack.py --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    void set_npu_model(const std::string& dir) { npu_model_ = dir; }
+#endif
     bool load(const std::string& pack_path, int device, std::string& err);
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err);
@@ -96,6 +102,13 @@ public:
     int64_t rounds = 0;
 
 private:
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    std::string npu_model_;
+    std::unique_ptr<draft::NpuDflash2> npu_;
+    bool npu_mode() const { return npu_ != nullptr; }
+#else
+    bool npu_mode() const { return false; }
+#endif
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }

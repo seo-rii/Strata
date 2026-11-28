@@ -233,6 +233,17 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (!npu_model_.empty()) {
+        try { npu_ = std::make_unique<draft::NpuDflash2>(npu_model_, path); }
+        catch (const std::exception& e) { err = e.what(); return false; }
+        tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [](const Tensor& t) {
+            return t.name.rfind("candidate_selector.", 0) != 0;
+        }), tensors_.end());
+        total = 0;
+        for (const auto& t : tensors_) total = ((total + 255) & ~uint64_t{255}) + t.bytes;
+    }
+#endif
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -241,13 +252,18 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
-    for (const Tensor& t : tensors_) {
+    uint64_t compact_offset = 0;
+    for (Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
 #else
         fseeko(f, data_off + (off_t) t.off, SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (npu_mode()) {
+            t.off = (compact_offset + 255) & ~uint64_t{255};
+            compact_offset = t.off + t.bytes;
+        }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -310,14 +326,21 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
+              dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
+              dev(&xqp_, (size_t) N_ * (npu_mode() ? 1 : 5) * B + 4096) &&
+              dev(&xdp_, (size_t) N_ / 32 * (npu_mode() ? 1 : 5) * B + 64) &&
+              dev(&h_, B * N_) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+              dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2) &&
+              dev(&landing_, B * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
+    if (!npu_mode()) {
+        ok = ok && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
+              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&xn_, B * N_) &&
               dev(&xc_, B * N_) && dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
-              dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+              dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130);
+        for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+    }
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
@@ -328,6 +351,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    if (npu_mode()) return true;
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -661,6 +685,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
 }
 
 bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err) {
+    if (parent.npu_mode()) { err = "the Intel NPU drafter supports one request"; return false; }
     if (parent.blob_ == nullptr) { err = "dflash2: the parent drafter has no pack loaded"; return false; }
     device_ = parent.device_;
     const OnDevice on_device(device_);
@@ -684,6 +709,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+    if (npu_mode() || src.npu_mode()) { err = "cannot clone Intel NPU state"; return false; }
     if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_) { err = "dflash2: the two drafters are not alike"; return false; }
     if (!src.context_wait(err) || !context_wait(err)) return false;
     const OnDevice on_device(device_);
@@ -756,7 +782,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
-    if (prof_ != nullptr) return true;   // the profile runs without graphs
+    if (npu_mode() || prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
@@ -825,6 +851,7 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const {
 // The log is OFF until this has allocated its pinned staging: a drafter that never ran alloc() (a --parallel slot's clone) keeps the old behaviour instead of
 // copying into a null staging buffer. Callable again by a clone's allocation, on the drafter's device.
 void Dflash2Drafter::init_ring_log() {
+    if (npu_mode()) return;
     const OnDevice on_device(device_);
     for (int64_t& t : slot_pos_) t = -1;
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
@@ -840,6 +867,9 @@ void Dflash2Drafter::init_ring_log() {
 }
 
 void Dflash2Drafter::reset() {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) { npu_->rewind(0); dpend_lo_ = dpend_hi_ = 0; }
+#endif
     have_ctx_ = 0;
     cur_ = Lineage{};
     stash_.clear();
@@ -972,6 +1002,17 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         while (l < lim && h[(size_t) l] == ids[l]) ++l;
         return l;
     };
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) {
+        const auto keep = lcp_of(cur_.hist);
+        npu_->rewind(keep);
+        have_ctx_ = ring_hi_ = keep;
+        dpend_lo_ = dpend_hi_ = 0;
+        cur_.hist.assign(ids, ids + resume);
+        if (cold) *cold = keep < resume;
+        return true;
+    }
+#endif
     if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
         const int64_t lcp = lcp_of(cur_.hist);
         const bool stale = ring_hi_ > lcp && lcp < resume;
@@ -1046,7 +1087,44 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     cur_.hist.insert(cur_.hist.end(), toks, toks + n);
 }
 
+#ifdef STRATA_HAVE_NPU_DFLASH2
+bool Dflash2Drafter::npu_context(const float* taps, int64_t n, int64_t pos, std::string& err) {
+    const OnDevice on_device(device_);
+    const size_t width = taps_.size() * N_;
+    try {
+        for (int64_t r = 0; r < n; r += kRows) {
+            const int count = (int) std::min<int64_t>(kRows, n-r);
+            if (cudaMemcpyAsync(npu_->taps(), taps + r*width, count*width*sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+                cudaStreamSynchronize(cs_) != cudaSuccess) { err = "NPU committed taps download failed"; return false; }
+            npu_->commit(pos+r, count);
+        }
+    } catch (const std::exception& e) { err = e.what(); return false; }
+    have_ctx_ = std::max(have_ctx_, pos+n);
+    ring_hi_ = std::max(ring_hi_, pos+n);
+    return true;
+}
+bool Dflash2Drafter::npu_block(const float* taps, int count, int64_t pos, std::string& err) {
+    if (!npu_context(taps, count, pos, err)) return false;
+    try {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        embed_(d_meta_ + 24, kRows, h_, cs_);
+        const size_t bytes = kRows * N_ * sizeof(float);
+        if (cudaMemcpyAsync(npu_->embeddings(), h_, bytes, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+            cudaStreamSynchronize(cs_) != cudaSuccess) { err = "NPU embedding download failed"; return false; }
+        const float* hidden = npu_->block(pos + count);
+        if (cudaMemcpyAsync(fn_, hidden, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "NPU result upload failed"; return false;
+        }
+        record_head(cs_);
+    } catch (const std::exception& e) { err = e.what(); return false; }
+    return true;
+}
+#endif
+
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) return npu_context(taps, n, pos0, err);
+#endif
     if (!context_wait(err)) return false;
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
@@ -1148,6 +1226,9 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 }
 
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) return npu_context(taps, n, pos0, err);
+#endif
     if (n < 1 || n > kRows) { err = "dflash2: context_async rows out of range"; return false; }
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
     const OnDevice on_device(device_);
@@ -1183,7 +1264,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-    if (!prof_ && !exec_[n_new]) {
+    if (!npu_mode() && !prof_ && !exec_[n_new]) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
         if (!capture(n_new, taps, err)) return false;
@@ -1200,6 +1281,11 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     std::atomic_thread_fence(std::memory_order_seq_cst);
     log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
+#ifdef STRATA_HAVE_NPU_DFLASH2
+    if (npu_) {
+        if (!npu_block(taps, n_new, pos0, err)) return false;
+    } else
+#endif
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -1246,6 +1332,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
 }
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) {
+    if (npu_mode()) { err = "use strata-npu-replay to inspect the NPU ring"; return false; }
     const OnDevice on_device(device_);
     if (!context_wait(err)) return false;
     const size_t per = (size_t) kRing * NKV_ * HD_;
