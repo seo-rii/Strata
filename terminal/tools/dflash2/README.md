@@ -1,12 +1,16 @@
 # DFlash2 acceptance experiment
 
+Build, export and replay the Intel NPU backend using the [Intel NPU drafting guide](../../../docs/INTEL_NPU_DFLASH2.md).
+
 Research tooling, not shipped with the app. It measures how many tokens per round the incoai DFlash2 drafter for
 Qwen3.8-Flash-Next would accept on Strata's quantized target. The measurement is offline, from hidden states the
 engine dumps. It is for developers who want to repeat or extend the experiment.
 
-The scripts keep the paths of the original run (`C:\dflash2-work` on the development PC, `C:\strata-test\dflash2` on
-the test box). Edit the paths before you reuse them. The method and results are in the project's internal notes
-and are not part of this tree.
+Pass `--work-dir` to `run_eval.py`. For the optional upstream model comparison, set
+`STRATA_DF2_WORK_DIR` and `STRATA_DF2_REFERENCE_MODEL`. The remote lab harness
+reads `STRATA_DF2_SSH_HOST` and `STRATA_DF2_REMOTE_DIR` and uses the same local
+work directory. Its legacy runner expects the lab's engine and pack layout.
+The NPU replay and parity tools take their files and directories on the command line.
 
 ## Engine variables
 
