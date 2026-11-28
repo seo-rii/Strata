@@ -1621,22 +1621,28 @@ def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None
 
 
 def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-                     backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+                     backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, pack: str | Path | None = None, **_ignored: Any) -> bool:
     """Would this choice use DFlash2, is the Q4_0 pack here, and is the converted pack (Q4_0 selector) not made yet? (Then setup / Load makes it, locally, once.)"""
+    if pack and _here(Path(pack)):
+        return False
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and bool(data_dir)
             and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
 
 
 def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-               backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+               backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, pack: str | Path | None = None, **_ignored: Any) -> bool:
     """Would this choice use the DFlash2 drafter if its file were here, and is it not here yet? (Then it is fetched before the start, once.)"""
+    if pack and _here(Path(pack)):
+        return False
     return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and not drafter_ready(data_dir, model_name, backend)
 
 
 def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
-                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, pack: str | Path | None = None, **_ignored: Any) -> bool:
     """Would this choice use DFlash2 with the tuned drafter (this set has an entry in SET_DEFAULTS) and is that file not here yet? (Setup, Load and `strata drafting fetch`
     fetch it, once; offline they skip it and the stock pack or the MTP runs.)"""
+    if pack and _here(Path(pack)):
+        return False
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) and bool(data_dir) and not tuned_ok(data_dir, tuned_variant(backend, model_name)))
 

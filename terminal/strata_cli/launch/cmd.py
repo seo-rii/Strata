@@ -346,6 +346,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if s.draft_device == "npu" and s.extra.get("--draft-model"):
+        pack = Path(s.extra["--draft-model"]).expanduser().resolve()
+        if not pack.is_file():
+            raise ValueError("The pinned DFlash2 pack must be a local file")
+        s.extra["--draft-model"] = str(pack)
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):

@@ -19,6 +19,12 @@ class PinnedDrafter(Base):
         return drafting.apply(cfg, data_dir=self.data, backend="cuda", archs=["sm_120"],
                               engine=self.exe, vram_mib=32768)
 
+    def test_pinned_pack_satisfies_launch_download_and_conversion(self):
+        options = dict(model_name=V31, data_dir=self.data, backend="cuda", pack=self.pinned())
+        for needs in (drafting.needs_pack, drafting.needs_tuned, drafting.needs_conversion):
+            with self.subTest(check=needs.__name__):
+                self.assertFalse(needs("dflash2", **options))
+
     def test_pin_wins_over_automatic_stock_and_tuned_selection(self):
         self.put_stock()
         self.put_tuned()
