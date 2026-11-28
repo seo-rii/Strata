@@ -50,7 +50,10 @@ public:
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
 #ifdef STRATA_HAVE_NPU_DFLASH2
-    void set_npu_model(const std::string& dir) { npu_model_ = dir; }
+    void set_npu_model(const std::string& dir, int64_t max_context = 0) {
+        npu_model_ = dir;
+        npu_max_context_ = max_context;
+    }
 #endif
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers (about 0.8 GB).
     bool load(const std::string& pack_path, int device, std::string& err);
@@ -173,6 +176,7 @@ public:
 private:
 #ifdef STRATA_HAVE_NPU_DFLASH2
     std::string npu_model_;
+    int64_t npu_max_context_ = 0;
     std::unique_ptr<draft::NpuDflash2> npu_;
     bool npu_context(const float* taps, int64_t n, int64_t pos, std::string& err);
     bool npu_block(const float* taps, int count, int64_t pos, std::string& err);

@@ -31,7 +31,7 @@ def test_ir_signed_nibbles_recover_df2p_weights(tmp_path):
 
 
 def test_failed_export_leaves_no_partial_model(tmp_path, monkeypatch):
-    def fail(pack, path, stage, precision, layout):
+    def fail(pack, path, stage, precision, layout, capacity):
         (stage / "context.bin").write_bytes(b"incomplete")
         raise ValueError("bad weights")
     monkeypatch.setattr(export_npu, "write_graphs", fail)
@@ -45,3 +45,9 @@ def test_failed_export_leaves_no_partial_model(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         export_npu.export(pack, target)
     assert (target / "manifest.json").read_text() == "existing"
+
+
+@pytest.mark.parametrize(("layout", "capacity"), [("fused", 7), ("fused", 2065), ("split", 512)])
+def test_reject_invalid_capacity(tmp_path, layout, capacity):
+    with pytest.raises(ValueError, match="capacity"):
+        export_npu.export(sample_pack(tmp_path), tmp_path / "graphs", layout=layout, capacity=capacity)

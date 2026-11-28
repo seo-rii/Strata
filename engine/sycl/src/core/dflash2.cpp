@@ -127,7 +127,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (cs_ == nullptr) cs_ = dpct::get_current_device().create_queue(true);
 #ifdef STRATA_HAVE_NPU_DFLASH2
     if (!npu_model_.empty()) {
-        try { npu_ = std::make_unique<draft::NpuDflash2>(npu_model_, path); }
+        try { npu_ = std::make_unique<draft::NpuDflash2>(npu_model_, path, npu_max_context_); }
         catch (const std::exception& e) { err = e.what(); return false; }
         tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [](const Tensor& t) {
             return t.name.rfind("candidate_selector.", 0) != 0;

@@ -1,5 +1,6 @@
 """Exercise committed-only DFlash2 state on an Intel NPU and compare it to PyTorch."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,19 +17,26 @@ def test_ring(replay, model_dir, pack, directory):
     # Real target embeddings are small. A scaled FP16 RMSNorm once produced
     # non-finite values for this amplitude.
     (0.015 * rng.normal(size=(8, 2560))).astype("<f4").tofile(directory / "embed.f32")
+    capacity = json.loads((model_dir / "manifest.json").read_text())["ring"]
+    # The full model crosses the physical ring boundary. A bounded model uses
+    # its last eight slots, exercising the largest legal anchor.
+    anchor = 2067 if capacity == 2064 else capacity
+    first = anchor - 8
     instructions = [
-        "block 2067 embed.f32 empty.f32",
-        "commit 2059 8 taps.f32",         # includes ring slots 2063 and 0
-        "block 2067 embed.f32 full.f32",
-        "block 2067 embed.f32 rejected.f32",  # the proposed rows never committed
-        "rewind 2062",
-        "block 2067 embed.f32 partial.f32",
-        "block 4105 embed.f32 boundary.f32",  # successive query rows lose a context row
-        "block 4110 embed.f32 expired.f32",   # the youngest survivor is 2049 rows old
+        f"block {anchor} embed.f32 empty.f32",
+        f"commit {first} 8 taps.f32",
+        f"block {anchor} embed.f32 full.f32",
+        f"block {anchor} embed.f32 rejected.f32",
+        f"rewind {first+3}",
+        f"block {anchor} embed.f32 partial.f32",
+    ]
+    if capacity == 2064:
+        instructions += ["block 4105 embed.f32 boundary.f32", "block 4110 embed.f32 expired.f32"]
+    instructions += [
         "rewind 0",
-        "block 2067 embed.f32 reset.f32",
-        "commit 2059 3 partial-taps.f32",
-        "block 2067 embed.f32 fresh-partial.f32",
+        f"block {anchor} embed.f32 reset.f32",
+        f"commit {first} 3 partial-taps.f32",
+        f"block {anchor} embed.f32 fresh-partial.f32",
     ]
     tensors = np.fromfile(directory / "taps.f32", "<f4").reshape(8, 12800)
     tensors[:3].tofile(directory / "partial-taps.f32")

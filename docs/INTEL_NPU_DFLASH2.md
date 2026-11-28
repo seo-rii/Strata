@@ -25,11 +25,14 @@ python -m pip install numpy
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-fp16
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-int4 --weights int4
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-fused --layout fused
+python terminal/tools/dflash2/export_npu.py drafter.pack df2-512 --layout fused --context-capacity 512
 ```
 
 The default export writes separate graphs for the context projection and each of the five candidate layers. The fused layout writes two XML/BIN pairs. All five candidate layers share one graph and keep their intermediate hidden rows on the NPU. Select either directory with the same engine flag. Both layouts record the DF2P SHA-256 in the manifest. Use the same pack for export and for inference. INT4 retains the Q4_0 matrix codes with group scales and requires a Q4_0 backbone. The GPU reads the selector from the original pack. SYCL requires its regular bf16-selector pack and a separate export made from that pack.
 
 ## Run
+
+For a service configured with `--max-context 512`, the 512-slot export reduces the number of padded keys and values in attention. Every visible token fits within those slots. Startup checks the requested context limit. Use the full 2,064-slot export for longer sessions and sliding-window decoding.
 
 Add these options to a working, single-GPU Flash-Next native engine command. Supply the same draft vocabulary and confidence as your GPU baseline.
 
@@ -66,6 +69,7 @@ $env:STRATA_DF2_NPU_TRACE = "$PWD/trace"
 # Run the engine with the NPU options above.
 Remove-Item Env:STRATA_DF2_NPU_TRACE
 build-npu/strata-npu-replay df2-fp16 drafter.pack trace/trace.txt
+build-npu/strata-npu-replay df2-fused drafter.pack trace/trace.txt --bench-block 50
 python terminal/tools/dflash2/compare_npu.py drafter.pack trace/trace.txt
 python terminal/tools/dflash2/check_npu_ring.py build-npu/strata-npu-replay.exe df2-fp16 drafter.pack
 ```

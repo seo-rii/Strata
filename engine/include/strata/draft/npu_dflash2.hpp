@@ -9,7 +9,7 @@ namespace strata::draft {
 // Host inputs and outputs can be staged directly by CUDA or SYCL.
 class NpuDflash2 {
 public:
-    NpuDflash2(const std::string& directory, const std::string& pack);
+    NpuDflash2(const std::string& directory, const std::string& pack, int64_t max_context = 0);
     ~NpuDflash2();
     NpuDflash2(const NpuDflash2&) = delete;
     NpuDflash2& operator=(const NpuDflash2&) = delete;

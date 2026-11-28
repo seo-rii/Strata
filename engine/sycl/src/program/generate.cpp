@@ -4578,7 +4578,7 @@ int main(int argc, char **argv) try {
             return 2;
         }
 #ifdef STRATA_HAVE_NPU_DFLASH2
-        df2.set_npu_model(o.draft_npu_model);
+        df2.set_npu_model(o.draft_npu_model, o.max_context);
 #endif
         if (!df2.load(o.draft_model, 0, err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",

@@ -39,7 +39,10 @@ public:
 
     /// Reads the pack (tools/dflash2_pack.py --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
 #ifdef STRATA_HAVE_NPU_DFLASH2
-    void set_npu_model(const std::string& dir) { npu_model_ = dir; }
+    void set_npu_model(const std::string& dir, int64_t max_context = 0) {
+        npu_model_ = dir;
+        npu_max_context_ = max_context;
+    }
 #endif
     bool load(const std::string& pack_path, int device, std::string& err);
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
@@ -104,6 +107,7 @@ public:
 private:
 #ifdef STRATA_HAVE_NPU_DFLASH2
     std::string npu_model_;
+    int64_t npu_max_context_ = 0;
     std::unique_ptr<draft::NpuDflash2> npu_;
     bool npu_mode() const { return npu_ != nullptr; }
 #else

@@ -234,13 +234,13 @@ class Backbone:
             terms.append(g.binary("Multiply", coeff, g.view(vals, 8, 160, 16)))
         return g.view(g.binary("Add", *terms), 8, 2560)
 
-    def block(self, layers):
+    def block(self, layers, capacity):
         g = self.g
         x = g.cast(g.param("hidden", (8, 2560), "f32"), "f16")
-        mask = g.param("mask", (1, 1, 8, 2072))
+        mask = g.param("mask", (1, 1, 8, capacity + 8))
         for layer in layers:
             suffix = str(layer) if len(layers) > 1 else ""
-            rings = [g.param(s + suffix, (2064, 8, 128)) for s in ("keys", "values")]
+            rings = [g.param(s + suffix, (capacity, 8, 128)) for s in ("keys", "values")]
             x = self.layer(layer, x, mask, rings)
         g.result(g.cast(x, "f32", "next_hidden"), "output")
 
@@ -265,7 +265,7 @@ class Backbone:
         q = g.transpose(g.view(q, 8, 8, 4, 128), (1, 2, 0, 3))
         def grouped(ring, block):
             rows = g.transpose(g.concat(ring, block, 0), (1, 0, 2))
-            return g.view(rows, 8, 1, 2072, 128)
+            return g.view(rows, 8, 1, rows.shape[1], 128)
         scores = g.mm(q, grouped(rings[0], k), transpose=True)
         scores = g.binary("Add", g.binary("Multiply", scores, g.const(128 ** -0.5)), mask)
         probs = g.op("Softmax", [scores], scores.shape, {"axis": 3})
@@ -281,7 +281,9 @@ class Backbone:
         return x
 
 
-def export(pack_path, directory, precision="fp16", layout="split"):
+def export(pack_path, directory, precision="fp16", layout="split", capacity=2064):
+    if capacity < 8 or capacity > 2064 or (capacity != 2064 and layout != "fused"):
+        raise ValueError("short context capacity requires --layout fused and 8 to 2064 slots")
     pack = Pack(pack_path, precision)
     directory.parent.mkdir(parents=True, exist_ok=True)
     if directory.exists():
@@ -289,11 +291,11 @@ def export(pack_path, directory, precision="fp16", layout="split"):
     with TemporaryDirectory(dir=directory.parent) as temporary:
         staged = Path(temporary) / "graphs"
         staged.mkdir()
-        write_graphs(pack, pack_path, staged, precision, layout)
+        write_graphs(pack, pack_path, staged, precision, layout, capacity)
         staged.rename(directory)
 
 
-def write_graphs(pack, pack_path, directory, precision, layout):
+def write_graphs(pack, pack_path, directory, precision, layout, capacity):
     if layout not in ("split", "fused"):
         raise ValueError("unknown NPU graph layout")
     blocks = [("block", range(5))] if layout == "fused" else [(f"layer{i}", [i]) for i in range(5)]
@@ -302,13 +304,13 @@ def write_graphs(pack, pack_path, directory, precision, layout):
         with path.with_suffix(".bin").open("wb") as weights:
             graph = Backbone(IR(path, weights), pack)
             if layers:
-                graph.block(layers)
+                graph.block(layers, capacity)
             else:
                 graph.context()
     with pack_path.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     (directory / "manifest.json").write_text(json.dumps(dict(format=2 if layout == "fused" else 1, layout=layout, pack_sha256=digest, weights=precision,
-        ring=2064, layers=5, block=8, rope_theta=float(pack.cfg["rope_theta"])), indent=2) + "\n")
+        ring=capacity, layers=5, block=8, rope_theta=float(pack.cfg["rope_theta"])), indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -317,6 +319,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--weights", choices=("fp16", "int4"), default="fp16")
     parser.add_argument("--layout", choices=("split", "fused"), default="split")
+    parser.add_argument("--context-capacity", type=int, default=2064,
+                        help="committed KV slots; a smaller fused graph requires --max-context at or below this size")
     args = parser.parse_args()
-    export(args.pack, args.directory, args.weights, args.layout)
+    export(args.pack, args.directory, args.weights, args.layout, args.context_capacity)
 

@@ -34,7 +34,7 @@ namespace strata::draft {
 namespace {
 using Bytes = std::vector<uint8_t>;
 namespace fs = std::filesystem;
-constexpr int rows = 8, ring = 2064, window = 2048, width = 1024;
+constexpr int rows = 8, full_ring = 2064, window = 2048, width = 1024;
 void check(ze_result_t rc, const std::string& op) {
     if (rc == ZE_RESULT_SUCCESS) return;
     char code[16];
@@ -130,11 +130,12 @@ struct NpuDflash2::Impl {
     std::vector<void*> allocations;
     std::array<ze_graph_handle_t, 6> graphs{};
     size_t block_graphs = 5;
+    size_t ring = full_ring;
     float* tap = nullptr;
     float* hidden[2]{};
     uint16_t *cosine = nullptr, *sine = nullptr, *mask = nullptr, *updates = nullptr;
     std::array<uint16_t*, 10> cache{};
-    std::array<int64_t, ring> tags;
+    std::vector<int64_t> tags;
     std::array<double, 64> frequency;
     fs::path trace_dir;
     std::ofstream trace;
@@ -297,11 +298,17 @@ struct NpuDflash2::Impl {
             sine[r*128+d] = sine[r*128+d+64] = quant::fp32_to_fp16(static_cast<float>(std::sin(angle)));
         }
     }
-    void init(const fs::path& dir, const fs::path& pack) {
+    void init(const fs::path& dir, const fs::path& pack, int64_t max_context) {
         const auto manifest = nlohmann::json::parse(std::ifstream(dir / "manifest.json"));
         const bool fused = manifest.at("format") == 2 && manifest.value("layout", "") == "fused";
         const bool split = manifest.at("format") == 1 && manifest.value("layout", "split") == "split";
-        if ((!split && !fused) || manifest.at("ring") != ring || manifest.at("layers") != 5 ||
+        const auto capacity = manifest.at("ring").get<int64_t>();
+        if (capacity < rows || capacity > full_ring || (split && capacity != full_ring))
+            throw std::runtime_error("invalid NPU context capacity");
+        if (capacity < full_ring && max_context > capacity)
+            throw std::runtime_error("--max-context exceeds this NPU graph's context capacity");
+        ring = static_cast<size_t>(capacity);
+        if ((!split && !fused) || manifest.at("layers") != 5 ||
             manifest.at("block") != rows || manifest.at("pack_sha256") != pack_hash(pack))
             throw std::runtime_error("NPU manifest does not match this DFlash2 pack");
         const double theta = manifest.at("rope_theta").get<double>();
@@ -314,7 +321,7 @@ struct NpuDflash2::Impl {
             if (!trace) throw std::runtime_error("cannot create NPU trace index");
         }
         open();
-        tags.fill(-1);
+        tags.assign(ring, -1);
         tap = buffer<float>(rows*12800);
         for (auto& x : hidden) x = buffer<float>(rows*2560);
         cosine = buffer<uint16_t>(rows*128);
@@ -346,19 +353,21 @@ struct NpuDflash2::Impl {
     }
 };
 
-NpuDflash2::NpuDflash2(const std::string& dir, const std::string& pack) : impl_(std::make_unique<Impl>()) { impl_->init(dir, pack); }
+NpuDflash2::NpuDflash2(const std::string& dir, const std::string& pack, int64_t max_context) : impl_(std::make_unique<Impl>()) { impl_->init(dir, pack, max_context); }
 NpuDflash2::~NpuDflash2() = default;
 float* NpuDflash2::taps() { return impl_->tap; }
 float* NpuDflash2::embeddings() { return impl_->hidden[0]; }
 void NpuDflash2::commit(int64_t first, int count) {
     if (first < 0 || first > INT32_MAX - rows || count < 1 || count > rows) throw std::runtime_error("invalid NPU commit range");
     auto& s = *impl_;
+    if (s.ring < full_ring && first + count > static_cast<int64_t>(s.ring))
+        throw std::runtime_error("commit exceeds NPU graph context capacity");
     std::fill(s.tap + count*12800, s.tap + rows*12800, 0.f);
     s.positions(first);
     s.run(0);
     s.sync();
     for (int r = 0; r < count; ++r) {
-        const size_t slot = (first + r) % ring;
+        const size_t slot = (first + r) % s.ring;
         for (size_t p = 0; p < s.cache.size(); ++p) {
             std::memcpy(s.cache[p] + slot*width, s.updates + (p*rows+r)*width, width*sizeof(uint16_t));
         }
@@ -374,10 +383,13 @@ void NpuDflash2::commit(int64_t first, int count) {
 const float* NpuDflash2::block(int64_t pos) {
     if (pos < 0 || pos > INT32_MAX - rows) throw std::runtime_error("invalid NPU block position");
     auto& s = *impl_;
+    const auto ring = s.ring;
+    if (ring < full_ring && pos > static_cast<int64_t>(ring))
+        throw std::runtime_error("block exceeds NPU graph context capacity");
     s.positions(pos);
     for (int r = 0; r < rows; ++r) {
         auto* mask = s.mask + r*(ring+rows);
-        for (int i = 0; i < ring; ++i) {
+        for (size_t i = 0; i < ring; ++i) {
             const int64_t p = s.tags[i];
             mask[i] = (p >= 0 && p < pos && pos+r-p < window) ? 0 : 0xfbff;  // -65504
         }
@@ -404,7 +416,7 @@ const float* NpuDflash2::block(int64_t pos) {
 int64_t NpuDflash2::missing(int64_t first, int64_t end) const {
     int64_t count = 0;
     for (auto pos = first; pos < end; ++pos) {
-        if (impl_->tags[pos % ring] != pos) ++count;
+        if (impl_->tags[pos % impl_->ring] != pos) ++count;
     }
     return count;
 }

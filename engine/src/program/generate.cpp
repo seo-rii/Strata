@@ -8296,7 +8296,7 @@ int main(int argc, char** argv) {
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
 #ifdef STRATA_HAVE_NPU_DFLASH2
-                df2.set_npu_model(o.draft_npu_model);
+                df2.set_npu_model(o.draft_npu_model, o.max_context);
 #endif
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
