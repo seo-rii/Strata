@@ -1,6 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/draft/candidate_trace.hpp"
+#include "strata/draft/phase_timing.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -1137,7 +1138,10 @@ bool Dflash2Drafter::npu_context(const float* taps, int64_t n, int64_t pos, std:
             if (!npu_copy(npu_->taps(), taps + r*width, count*width*sizeof(float), cudaMemcpyDeviceToHost, "taps", err)) return false;
             const auto start = path_timing() ? Clock::now() : Clock::time_point{};
             npu_->commit(pos+r, count);
-            if (path_timing()) std::fprintf(stderr, "strata path npu: context_ms=%.4f\n", ms_since(start));
+            if (path_timing()) {
+                draft::trace_phase("context", start, Clock::now());
+                std::fprintf(stderr, "strata path npu: context_ms=%.4f\n", ms_since(start));
+            }
         }
     } catch (const std::exception& e) { err = e.what(); return false; }
     have_ctx_ = std::max(have_ctx_, pos+n);
@@ -1153,7 +1157,10 @@ bool Dflash2Drafter::npu_block(const float* taps, int count, int64_t pos, std::s
         if (!npu_copy(npu_->embeddings(), h_, bytes, cudaMemcpyDeviceToHost, "embeddings", err)) return false;
         const auto start = path_timing() ? Clock::now() : Clock::time_point{};
         const float* hidden = npu_->block(pos + count);
-        if (path_timing()) std::fprintf(stderr, "strata path npu: block_ms=%.4f\n", ms_since(start));
+        if (path_timing()) {
+            draft::trace_phase("block", start, Clock::now());
+            std::fprintf(stderr, "strata path npu: block_ms=%.4f\n", ms_since(start));
+        }
         if (!npu_copy(fn_, hidden, bytes, cudaMemcpyHostToDevice, "hidden", err)) return false;
         record_head(cs_);
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -1357,6 +1364,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (path_timing()) {
         const double wait_ms = ms_since(finish_start);
+        draft::trace_phase("candidate", t0, Clock::now());
         float stream_ms = 0, upload_ms = 0;
         cudaEventElapsedTime(&stream_ms, ev_a_, ev_b_);
 #ifdef STRATA_HAVE_NPU_DFLASH2

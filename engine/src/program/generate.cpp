@@ -209,6 +209,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 
 #include <array>
 #include <chrono>
+#include "strata/draft/phase_timing.hpp"
 #include <algorithm>
 #include <memory>
 #include <iostream>
@@ -23165,6 +23166,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point tw2 = Clock::now();
                 if (token_path) {
                     auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
+                    strata::draft::trace_phase("verify", tw0, tw1);
                     std::fprintf(stderr, "strata path window: rows=%d emit=%lld gap_ms=%.3f verify_ms=%.3f commit_emit_ms=%.3f "
                                  "expert_wait_ms=%.3f file_work_ms=%.3f file_bytes=%llu\n", T, (long long)(produced_n-last_produced),
                                  ms(tw2-last_emit), ms(tw1-tw0), ms(tw2-tw1), drive.d.ms_cold_wait-fetch0, src.file_ms()-fill0,

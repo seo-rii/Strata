@@ -18,8 +18,9 @@ import threading
 import time
 
 
-def run(exe, args, scenario, log_path, ready_timeout=900, req_timeout=600):
+def run(exe, args, scenario, log_path, ready_timeout=900, req_timeout=600, lifecycle=None):
     log = open(log_path, "ab")
+    start = time.perf_counter()
     proc = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
     lines = []
     cv = threading.Condition()
@@ -54,6 +55,8 @@ def run(exe, args, scenario, log_path, ready_timeout=900, req_timeout=600):
         if ln is None:
             raise RuntimeError("the engine ended before READY")
         if ln.startswith("READY"):
+            if lifecycle is not None:
+                lifecycle["ready_ms"] = 1000 * (time.perf_counter() - start)
             break
     done = {}
     results = []
@@ -71,6 +74,8 @@ def run(exe, args, scenario, log_path, ready_timeout=900, req_timeout=600):
             if ln is None:
                 raise RuntimeError("the engine ended during %s" % req["name"])
             if ln.startswith("T "):
+                if lifecycle is not None and "first_token_ms" not in lifecycle:
+                    lifecycle["first_token_ms"] = 1000 * (time.perf_counter() - start)
                 out.append(int(ln.split()[1]))
             elif ln.startswith("RESUME "):
                 resume = int(ln.split()[1])
