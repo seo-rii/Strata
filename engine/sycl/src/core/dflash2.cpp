@@ -4,6 +4,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/draft/candidate_trace.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -683,7 +684,10 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         npu_->rewind(keep);
         have_ctx_ = ring_hi_ = keep;
         cur_.hist.assign(ids, ids + resume);
-        if (cold) *cold = keep < resume;
+        last_missing = npu_->missing(std::max<int64_t>(0, n - (window_ - 1)), resume);
+        ring_stats.rows_missing += last_missing;
+        if (last_missing) ++ring_stats.cold_starts;
+        if (cold) *cold = last_missing > 0;
         return true;
     }
 #endif
@@ -840,6 +844,9 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         drafts[i] = made ? h_out_[i] : 0;
         if (probs) probs[i] = made ? reinterpret_cast<const float*>(h_out_)[16 + i] : 0.0f;
     }
+    if (!draft::trace_candidates(s, h_meta_[16], ndraft_, drafts,
+            reinterpret_cast<const volatile float*>(h_out_) + 16,
+            [&](int32_t* dst, size_t bytes) { cs_->memcpy(dst, toptok_, bytes).wait_and_throw(); return true; }, err)) return false;
     have_ctx_ = std::max<int64_t>(have_ctx_, s);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);

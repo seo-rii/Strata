@@ -2691,7 +2691,7 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "this engine was built without Intel NPU drafting\n");
         return 2;
 #endif
-        if (o.draft != "dflash2" || o.batch > 1 || (!o.greedy && o.temperature > 0) || o.draft_fallback == "mtp") {
+        if (o.draft != "dflash2" || o.batch > 0 || (!o.greedy && o.temperature > 0) || o.draft_fallback == "mtp") {
             std::fprintf(stderr, "Intel NPU needs explicit DFlash2, a single request, greedy decoding and no MTP fallback\n");
             return 2;
         }

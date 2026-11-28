@@ -18,6 +18,7 @@ public:
     float* embeddings();  // [8, 2560], anchor followed by seven mask embeddings
     void commit(int64_t first, int count);
     const float* block(int64_t anchor_position);  // normalized [8, 2560]
+    int64_t missing(int64_t first, int64_t end) const;  // committed rows absent from this window
     void rewind(int64_t prefix);  // remove committed tags at or after prefix
 private:
     struct Impl;

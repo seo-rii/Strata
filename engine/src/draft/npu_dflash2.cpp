@@ -9,12 +9,16 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <new>
+#include <random>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <limits>
+#include <system_error>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -93,6 +97,7 @@ struct Loader {
 #define ZE_FN(name) decltype(&::name) name = get<decltype(&::name)>(#name)
     ZE_FN(zeInit);
     ZE_FN(zeDriverGet);
+    ZE_FN(zeDriverGetProperties);
     ZE_FN(zeDeviceGet);
     ZE_FN(zeDeviceGetProperties);
     ZE_FN(zeDriverGetExtensionFunctionAddress);
@@ -117,6 +122,11 @@ struct NpuDflash2::Impl {
     ze_command_list_handle_t list = nullptr;
     ze_graph_dditable_ext_t* api = nullptr;
     ze_device_graph_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES};
+    std::string cache_device;
+    struct AlignedDelete {
+        void operator()(uint8_t* p) const { ::operator delete(p, std::align_val_t(4096)); }
+    };
+    std::vector<std::unique_ptr<uint8_t, AlignedDelete>> native_images;
     std::vector<void*> allocations;
     std::array<ze_graph_handle_t, 6> graphs{};
     float* tap = nullptr;
@@ -125,6 +135,16 @@ struct NpuDflash2::Impl {
     std::array<uint16_t*, 10> cache{};
     std::array<int64_t, ring> tags;
     std::array<double, 64> frequency;
+    fs::path trace_dir;
+    std::ofstream trace;
+    uint64_t record = 0;
+
+    void trace_binary(const std::string& name, const float* values, size_t count) {
+        std::ofstream out(trace_dir / name, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(values), count*sizeof(float));
+        out.close();
+        if (!out) throw std::runtime_error("cannot write NPU trace " + name);
+    }
 
     ~Impl() {
         if (list) ze.zeCommandListHostSynchronize(list, UINT64_MAX);
@@ -151,12 +171,16 @@ struct NpuDflash2::Impl {
                 if (p.type == ZE_DEVICE_TYPE_VPU && p.vendorId == 0x8086) {
                     dev = device;
                     driver = d;
+                    cache_device = hex(p.uuid.id, sizeof p.uuid.id);
                     break;
                 }
             }
             if (dev) break;
         }
         if (!dev) throw std::runtime_error("no Intel NPU in Level Zero");
+        ze_driver_properties_t driver_props{ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES};
+        check(ze.zeDriverGetProperties(driver, &driver_props), "driver version");
+        cache_device += "-" + std::to_string(driver_props.driverVersion);
         check(ze.zeDriverGetExtensionFunctionAddress(driver, ZE_GRAPH_EXT_NAME, reinterpret_cast<void**>(&api)), "graph extension");
         if (!api) throw std::runtime_error("Intel NPU graph extension is missing");
         check(api->pfnDeviceGetGraphProperties(dev, &props), "compiler properties");
@@ -182,6 +206,37 @@ struct NpuDflash2::Impl {
         std::memset(ptr, 0, count * sizeof(T));
         return static_cast<T*>(ptr);
     }
+    bool restore_native(const fs::path& path, ze_graph_handle_t& graph) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > (1LL << 30)) return false;
+        std::unique_ptr<uint8_t, AlignedDelete> data(static_cast<uint8_t*>(::operator new(static_cast<size_t>(size), std::align_val_t(4096))));
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(data.get()), size)) return false;
+        ze_graph_desc_t desc{ZE_STRUCTURE_TYPE_GRAPH_DESC, nullptr, ZE_GRAPH_FORMAT_NATIVE, static_cast<size_t>(size), data.get(), ""};
+        if (api->pfnCreate(ctx, dev, &desc, &graph) != ZE_RESULT_SUCCESS) {
+            if (graph) api->pfnDestroy(graph);
+            graph = nullptr;
+            return false;
+        }
+        native_images.push_back(std::move(data));
+        return true;
+    }
+    void save_native(const fs::path& path, ze_graph_handle_t graph) {
+        size_t size = 0;
+        if (api->pfnGetNativeBinary(graph, &size, nullptr) != ZE_RESULT_SUCCESS || !size || size > (1ULL << 30)) return;
+        std::error_code ec;
+        fs::create_directories(path.parent_path(), ec);
+        if (ec) return;  // A read-only distribution still works.
+        Bytes data(size);
+        if (api->pfnGetNativeBinary(graph, &size, data.data()) != ZE_RESULT_SUCCESS) return;
+        const fs::path temp = path.string() + "." + std::to_string(std::random_device{}()) + ".tmp";
+        std::ofstream out(temp, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(size));
+        out.close();
+        if (out) fs::rename(temp, path, ec);
+        if (!out || ec) fs::remove(temp, ec);
+    }
     void build(size_t id, const fs::path& dir, const std::string& name, std::map<std::string, Port> inputs, Port output) {
         Bytes ir;
         append(ir, props.compilerVersion);
@@ -190,7 +245,17 @@ struct NpuDflash2::Impl {
         append_file(ir, dir / (name + ".bin"));
         ze_graph_desc_t desc{ZE_STRUCTURE_TYPE_GRAPH_DESC, nullptr, ZE_GRAPH_FORMAT_NGRAPH_LITE, ir.size(), ir.data(), ""};
         auto& gr = graphs[id];
-        check(api->pfnCreate(ctx, dev, &desc, &gr), "compile " + name);
+        const auto start = std::chrono::steady_clock::now();
+        uint8_t digest[32];
+        sha256_hash(digest, ir.data(), ir.size());
+        const auto cache_file = dir / ".cache" / cache_device / (hex(digest, sizeof digest) + ".blob");
+        const bool cached = restore_native(cache_file, gr);
+        if (!cached) {
+            check(api->pfnCreate(ctx, dev, &desc, &gr), "compile " + name);
+            save_native(cache_file, gr);
+        }
+        std::fprintf(stderr, "strata dflash2: NPU %s %s in %.0f ms\n", name.c_str(), cached ? "cached" : "compiled",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count());
         ze_graph_properties_t gp{ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES};
         check(api->pfnGetProperties(gr, &gp), "compiled graph");
         bool result = false;
@@ -239,6 +304,12 @@ struct NpuDflash2::Impl {
         const double theta = manifest.at("rope_theta").get<double>();
         if (!std::isfinite(theta) || theta <= 0) throw std::runtime_error("invalid NPU rope_theta");
         for (int i = 0; i < 64; ++i) frequency[i] = std::pow(theta, -static_cast<double>(i)/64);
+        if (const char* path = std::getenv("STRATA_DF2_NPU_TRACE"); path && *path) {
+            trace_dir = path;
+            if (!fs::create_directory(trace_dir)) throw std::runtime_error("NPU trace needs a new directory");
+            trace.open(trace_dir / "trace.txt");
+            if (!trace) throw std::runtime_error("cannot create NPU trace index");
+        }
         open();
         tags.fill(-1);
         tap = buffer<float>(rows*12800);
@@ -283,6 +354,12 @@ void NpuDflash2::commit(int64_t first, int count) {
         }
         s.tags[slot] = first+r;
     }
+    if (s.trace.is_open()) {
+        const auto name = std::to_string(++s.record) + "-taps.f32";
+        s.trace_binary(name, s.tap, count*12800);
+        s.trace << "commit " << first << ' ' << count << ' ' << name << std::endl;
+        if (!s.trace) throw std::runtime_error("cannot write NPU trace index");
+    }
 }
 const float* NpuDflash2::block(int64_t pos) {
     if (pos < 0 || pos > INT32_MAX - rows) throw std::runtime_error("invalid NPU block position");
@@ -296,11 +373,33 @@ const float* NpuDflash2::block(int64_t pos) {
         }
         std::fill(mask+ring, mask+ring+rows, uint16_t{0});
     }
-    for (size_t i = 1; i <= 5; ++i) s.run(i);
-    s.sync();
+    std::string prefix;
+    if (s.trace.is_open()) {
+        prefix = std::to_string(++s.record);
+        s.trace_binary(prefix + "-embeddings.f32", s.hidden[0], rows*2560);
+    }
+    for (size_t i = 1; i <= 5; ++i) {
+        s.run(i);
+        s.sync();  // Each layer consumes the preceding layer's output buffer.
+    }
+    if (!std::all_of(s.hidden[1], s.hidden[1]+rows*2560, [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("Intel NPU returned non-finite DFlash2 hidden rows");
+    if (s.trace.is_open()) {
+        s.trace_binary(prefix + "-expected.f32", s.hidden[1], rows*2560);
+        s.trace << "block " << pos << ' ' << prefix << "-embeddings.f32 " << prefix << "-replayed.f32" << std::endl;
+        if (!s.trace) throw std::runtime_error("cannot write NPU trace index");
+    }
     return s.hidden[1];
 }
+int64_t NpuDflash2::missing(int64_t first, int64_t end) const {
+    int64_t count = 0;
+    for (auto pos = first; pos < end; ++pos) {
+        if (impl_->tags[pos % ring] != pos) ++count;
+    }
+    return count;
+}
 void NpuDflash2::rewind(int64_t prefix) {
+    if (impl_->trace.is_open()) impl_->trace << "rewind " << prefix << std::endl;
     for (auto& tag : impl_->tags) if (tag >= prefix) tag = -1;
 }
 }  // namespace strata::draft

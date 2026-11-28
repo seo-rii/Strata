@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/draft/candidate_trace.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -1009,7 +1010,10 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         have_ctx_ = ring_hi_ = keep;
         dpend_lo_ = dpend_hi_ = 0;
         cur_.hist.assign(ids, ids + resume);
-        if (cold) *cold = keep < resume;
+        last_missing = npu_->missing(std::max<int64_t>(0, n - (window_ - 1)), resume);
+        ring_stats.rows_missing += last_missing;
+        if (last_missing) ++ring_stats.cold_starts;
+        if (cold) *cold = last_missing > 0;
         return true;
     }
 #endif
@@ -1320,6 +1324,9 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
     }
+    if (!draft::trace_candidates(s, h_meta_[16], ndraft_, drafts,
+            reinterpret_cast<const volatile float*>(h_out_) + 16,
+            [&](int32_t* dst, size_t bytes) { return cudaMemcpy(dst, toptok_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess; }, err)) return false;
     if (timing_) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;
