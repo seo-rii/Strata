@@ -31,7 +31,7 @@ def test_ir_signed_nibbles_recover_df2p_weights(tmp_path):
 
 
 def test_failed_export_leaves_no_partial_model(tmp_path, monkeypatch):
-    def fail(pack, path, stage, precision):
+    def fail(pack, path, stage, precision, layout):
         (stage / "context.bin").write_bytes(b"incomplete")
         raise ValueError("bad weights")
     monkeypatch.setattr(export_npu, "write_graphs", fail)

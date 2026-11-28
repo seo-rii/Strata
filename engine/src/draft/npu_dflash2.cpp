@@ -129,6 +129,7 @@ struct NpuDflash2::Impl {
     std::vector<std::unique_ptr<uint8_t, AlignedDelete>> native_images;
     std::vector<void*> allocations;
     std::array<ze_graph_handle_t, 6> graphs{};
+    size_t block_graphs = 5;
     float* tap = nullptr;
     float* hidden[2]{};
     uint16_t *cosine = nullptr, *sine = nullptr, *mask = nullptr, *updates = nullptr;
@@ -298,7 +299,9 @@ struct NpuDflash2::Impl {
     }
     void init(const fs::path& dir, const fs::path& pack) {
         const auto manifest = nlohmann::json::parse(std::ifstream(dir / "manifest.json"));
-        if (manifest.at("format") != 1 || manifest.at("ring") != ring || manifest.at("layers") != 5 ||
+        const bool fused = manifest.at("format") == 2 && manifest.value("layout", "") == "fused";
+        const bool split = manifest.at("format") == 1 && manifest.value("layout", "split") == "split";
+        if ((!split && !fused) || manifest.at("ring") != ring || manifest.at("layers") != 5 ||
             manifest.at("block") != rows || manifest.at("pack_sha256") != pack_hash(pack))
             throw std::runtime_error("NPU manifest does not match this DFlash2 pack");
         const double theta = manifest.at("rope_theta").get<double>();
@@ -325,13 +328,20 @@ struct NpuDflash2::Impl {
         auto context = common;
         context["taps"] = {tap,rows*12800,fp};
         build(0, dir, "context", context, {updates,10*rows*width,half});
+        auto inputs = common;
+        inputs["mask"] = {mask,rows*(ring+rows),half};
         for (size_t l = 0; l < 5; ++l) {
-            auto inputs = common;
-            inputs["mask"] = {mask,rows*(ring+rows),half};
-            inputs["keys"] = {cache[2*l],ring*width,half};
-            inputs["values"] = {cache[2*l+1],ring*width,half};
+            const auto suffix = fused ? std::to_string(l) : "";
+            inputs["keys" + suffix] = {cache[2*l],ring*width,half};
+            inputs["values" + suffix] = {cache[2*l+1],ring*width,half};
+            if (fused) continue;
             inputs["hidden"] = {hidden[l%2],rows*2560,fp};
             build(1+l, dir, "layer" + std::to_string(l), inputs, {hidden[(l+1)%2],rows*2560,fp});
+        }
+        if (fused) {
+            block_graphs = 1;
+            inputs["hidden"] = {hidden[0],rows*2560,fp};
+            build(1, dir, "block", inputs, {hidden[1],rows*2560,fp});
         }
     }
 };
@@ -378,7 +388,7 @@ const float* NpuDflash2::block(int64_t pos) {
         prefix = std::to_string(++s.record);
         s.trace_binary(prefix + "-embeddings.f32", s.hidden[0], rows*2560);
     }
-    for (size_t i = 1; i <= 5; ++i) {
+    for (size_t i = 1; i <= s.block_graphs; ++i) {
         s.run(i);
         s.sync();  // Each layer consumes the preceding layer's output buffer.
     }

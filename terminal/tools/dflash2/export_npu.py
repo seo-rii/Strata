@@ -234,18 +234,25 @@ class Backbone:
             terms.append(g.binary("Multiply", coeff, g.view(vals, 8, 160, 16)))
         return g.view(g.binary("Add", *terms), 8, 2560)
 
-    def block(self, layer):
+    def block(self, layers):
+        g = self.g
+        x = g.cast(g.param("hidden", (8, 2560), "f32"), "f16")
+        mask = g.param("mask", (1, 1, 8, 2072))
+        for layer in layers:
+            suffix = str(layer) if len(layers) > 1 else ""
+            rings = [g.param(s + suffix, (2064, 8, 128)) for s in ("keys", "values")]
+            x = self.layer(layer, x, mask, rings)
+        g.result(g.cast(x, "f32", "next_hidden"), "output")
+
+    def layer(self, layer, x, mask, rings):
         g = self.g
         p = f"layers.{layer}."
-        x = g.cast(g.param("hidden", (8, 2560), "f32"), "f16")
         # The trained dynamic convolutions can grow residuals above 1e6. Carry
         # the residual in units of 256, folding that exact factor into the two
         # residual branches. Only the first graph consumes unscaled embeddings.
         attn_input = self.norm(x, p + "input_layernorm", 1 if layer == 0 else 256)
         if layer == 0:
             x = g.binary("Multiply", x, g.const(1 / 256))
-        mask = g.param("mask", (1, 1, 8, 2072))
-        rings = [g.param(s, (2064, 8, 128)) for s in ("keys", "values")]
         def prepare(x, name):
             dyn = g.view(self.linear(x, p + name + ".kernel_projection"), 8, 4, 160)
             base = self.pack.weight(p + name + ".base_kernel")
@@ -271,10 +278,10 @@ class Backbone:
         x = g.binary("Add", x, self.convolution(m, dyn, base, 1))
         if layer == 4:
             x = self.norm(x, "norm", 256)
-        g.result(g.cast(x, "f32", "next_hidden"), "output")
+        return x
 
 
-def export(pack_path, directory, precision="fp16"):
+def export(pack_path, directory, precision="fp16", layout="split"):
     pack = Pack(pack_path, precision)
     directory.parent.mkdir(parents=True, exist_ok=True)
     if directory.exists():
@@ -282,22 +289,25 @@ def export(pack_path, directory, precision="fp16"):
     with TemporaryDirectory(dir=directory.parent) as temporary:
         staged = Path(temporary) / "graphs"
         staged.mkdir()
-        write_graphs(pack, pack_path, staged, precision)
+        write_graphs(pack, pack_path, staged, precision, layout)
         staged.rename(directory)
 
 
-def write_graphs(pack, pack_path, directory, precision):
-    for index in range(-1, 5):
-        path = directory / ("context" if index < 0 else f"layer{index}")
+def write_graphs(pack, pack_path, directory, precision, layout):
+    if layout not in ("split", "fused"):
+        raise ValueError("unknown NPU graph layout")
+    blocks = [("block", range(5))] if layout == "fused" else [(f"layer{i}", [i]) for i in range(5)]
+    for name, layers in [("context", []), *blocks]:
+        path = directory / name
         with path.with_suffix(".bin").open("wb") as weights:
             graph = Backbone(IR(path, weights), pack)
-            if index < 0:
-                graph.context()
+            if layers:
+                graph.block(layers)
             else:
-                graph.block(index)
+                graph.context()
     with pack_path.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    (directory / "manifest.json").write_text(json.dumps(dict(format=1, pack_sha256=digest, weights=precision,
+    (directory / "manifest.json").write_text(json.dumps(dict(format=2 if layout == "fused" else 1, layout=layout, pack_sha256=digest, weights=precision,
         ring=2064, layers=5, block=8, rope_theta=float(pack.cfg["rope_theta"])), indent=2) + "\n")
 
 
@@ -306,6 +316,7 @@ if __name__ == "__main__":
     parser.add_argument("pack", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--weights", choices=("fp16", "int4"), default="fp16")
+    parser.add_argument("--layout", choices=("split", "fused"), default="split")
     args = parser.parse_args()
-    export(args.pack, args.directory, args.weights)
+    export(args.pack, args.directory, args.weights, args.layout)
 

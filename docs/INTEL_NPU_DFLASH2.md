@@ -24,9 +24,10 @@ cmake --build build-npu --target strata strata-npu-replay dflash2_parity
 python -m pip install numpy
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-fp16
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-int4 --weights int4
+python terminal/tools/dflash2/export_npu.py drafter.pack df2-fused --layout fused
 ```
 
-Each export creates a new directory containing six XML/BIN pairs and a manifest with the DF2P SHA-256. Use the same pack for export and for inference. INT4 retains the Q4_0 matrix codes with group scales and requires a Q4_0 backbone. The GPU reads the selector from the original pack. SYCL requires its regular bf16-selector pack and a separate export made from that pack.
+The default export writes separate graphs for the context projection and each of the five candidate layers. The fused layout writes two XML/BIN pairs. All five candidate layers share one graph and keep their intermediate hidden rows on the NPU. Select either directory with the same engine flag. Both layouts record the DF2P SHA-256 in the manifest. Use the same pack for export and for inference. INT4 retains the Q4_0 matrix codes with group scales and requires a Q4_0 backbone. The GPU reads the selector from the original pack. SYCL requires its regular bf16-selector pack and a separate export made from that pack.
 
 ## Run
 
