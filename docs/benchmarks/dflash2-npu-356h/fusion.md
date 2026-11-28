@@ -2,6 +2,8 @@
 
 The Intel NPU ran the five DFlash2 candidate layers in one Level Zero graph. The RTX 5070 Laptop ran the same Coder target, vocabulary head, selector and verifier in every arm. The GPU baseline also ran the draft backbone on the RTX. Measurements were taken on November 28, 2026 with Intel AI Boost driver 32.0.100.5540 and graph compiler 8.3.
 
+The follow-up measured transfers, target verification and cold expert reads through token confirmation, then repeated the GPU and NPU generation comparison after changing the Windows reader. [Token path measurements](token-path.md).
+
 ## Candidate block
 
 The input came from a real target trace with 20 committed rows. Each measurement restored the same eight input embeddings before executing the block. Each pass discarded six warm-up iterations and timed 50 iterations. The paired passes ran A, B, B, A. Model loading, driver compilation and target inference were outside these timings.

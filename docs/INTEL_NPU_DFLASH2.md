@@ -67,6 +67,8 @@ Absolute row tags implement the 2,048-token sliding window over 2,064 slots. On 
 
 ## Reproduce and compare
 
+To measure time through token confirmation, enable `STRATA_TOKEN_PATH=1`, `STRATA_DECODE_TIMING=1` and, on Windows, `STRATA_TOKEN_PATH_READS=1` during a serve request. The engine logs transfer times, target verification and cold expert reads. Eligible unbuffered Windows decode reads go straight into their final expert buffers by default. `STRATA_PACKED_STAGE_IO=0` selects the previous reader for comparison. [356H measurements and trace reader](benchmarks/dflash2-npu-356h/token-path.md).
+
 `STRATA_DF2_NPU_TRACE` names a new directory. Set it during a greedy request to capture the committed taps, block embeddings, and normalized outputs. Then unset it before replay. The optional Python comparison needs PyTorch, NumPy, safetensors, and the checkout's GGUF Python reader.
 
 ```powershell
