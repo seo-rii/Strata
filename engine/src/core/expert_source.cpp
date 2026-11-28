@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/draft/phase_timing.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -5888,6 +5889,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     static thread_local std::vector<uint8_t> mstate;   // per miss: 0 ready, 1 being read, 2 landed, 3 computed
     miss.clear();
     int64_t npend = 0;
+    static const bool detail = std::getenv("STRATA_TOKEN_PHASE_DETAIL") != nullptr;
     double cold_r_ms = 0;
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -5895,10 +5897,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
                 miss.push_back(ids[i]);
         if (d.cold_mode == 0) {
-            static const bool time_reads = std::getenv("STRATA_TOKEN_PATH") != nullptr;
+            static const bool time_reads = detail || std::getenv("STRATA_TOKEN_PATH") != nullptr;
             const auto start = time_reads ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
-            if (time_reads) d.ms_cold_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+            if (time_reads) {
+                const auto end = std::chrono::steady_clock::now();
+                d.ms_cold_wait += std::chrono::duration<double, std::milli>(end-start).count();
+                if (detail) strata::draft::trace_phase("expert_read", start, end);
+            }
         } else {
             mstate.assign(miss.size(), 0);
             const auto r0 = std::chrono::steady_clock::now();
@@ -6058,6 +6064,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (njobs > 0 && npend == 0) {
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+        if (detail) strata::draft::trace_phase("expert_pool", c3, std::chrono::steady_clock::now());
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;

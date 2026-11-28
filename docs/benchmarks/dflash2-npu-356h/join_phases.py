@@ -82,6 +82,9 @@ def join(requests, log, samples):
             if phase == "context":
                 req.setdefault("context_phases", []).append(samples.window(begin,end))
                 continue
+            if phase in ("expert_pool", "expert_read", "block_submit", "block_fence"):
+                pending.setdefault(phase, []).append(samples.window(begin,end))
+                continue
             pending[phase] = samples.window(begin,end)
             if phase == "verify":
                 pending["verify_first50"] = samples.window(begin,min(end,begin+50_000_000))

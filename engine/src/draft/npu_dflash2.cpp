@@ -1,4 +1,5 @@
 #include "strata/draft/npu_dflash2.hpp"
+#include "strata/draft/phase_timing.hpp"
 #include "strata/quant/fp16.hpp"
 #ifdef STRATA_NPU_BLOCK_CONTROL
 #include "npu_block_control.hpp"
@@ -136,6 +137,12 @@ struct NpuDflash2::Impl {
         void operator()(uint8_t* p) const { ::operator delete(p, std::align_val_t(4096)); }
     };
     std::vector<std::unique_ptr<uint8_t, AlignedDelete>> native_images;
+#ifdef _WIN32
+    struct Unmap {
+        void operator()(const void* view) const { UnmapViewOfFile(view); }
+    };
+    std::vector<std::unique_ptr<const void, Unmap>> native_views;
+#endif
     std::vector<void*> allocations;
     std::array<ze_graph_handle_t, 6> graphs{};
     size_t block_graphs = 5;
@@ -237,19 +244,48 @@ struct NpuDflash2::Impl {
         std::memset(ptr, 0, count * sizeof(T));
         return static_cast<T*>(ptr);
     }
+    bool create_native(const uint8_t* data, size_t size, ze_graph_handle_t& graph) {
+        ze_graph_desc_t desc{ZE_STRUCTURE_TYPE_GRAPH_DESC, nullptr, ZE_GRAPH_FORMAT_NATIVE, size, data, ""};
+        if (api->pfnCreate(ctx, dev, &desc, &graph) == ZE_RESULT_SUCCESS) return true;
+        if (graph) api->pfnDestroy(graph);
+        graph = nullptr;
+        return false;
+    }
+#ifdef _WIN32
+    bool restore_mapped(const fs::path& path, ze_graph_handle_t& graph) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size{};
+        HANDLE mapping = nullptr;
+        if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= (1LL << 30))
+            mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        CloseHandle(file);
+        if (!mapping) return false;
+        std::unique_ptr<const void, Unmap> view(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+        CloseHandle(mapping);
+        if (!view) return false;
+        native_views.push_back(std::move(view));
+        if (create_native(static_cast<const uint8_t*>(native_views.back().get()), static_cast<size_t>(size.QuadPart), graph)) {
+            std::fprintf(stderr, "strata dflash2: mapped %lld native graph bytes\n", size.QuadPart);
+            return true;
+        }
+        native_views.pop_back();
+        return false;
+    }
+#endif
     bool restore_native(const fs::path& path, ze_graph_handle_t& graph) {
+#ifdef _WIN32
+        const char* mapped = std::getenv("STRATA_DF2_NPU_MAPPED_CACHE");
+        if (mapped && std::strcmp(mapped, "1") == 0 && restore_mapped(path, graph)) return true;
+#endif
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         const auto size = file.tellg();
         if (size <= 0 || size > (1LL << 30)) return false;
         std::unique_ptr<uint8_t, AlignedDelete> data(static_cast<uint8_t*>(::operator new(static_cast<size_t>(size), std::align_val_t(4096))));
         file.seekg(0);
         if (!file.read(reinterpret_cast<char*>(data.get()), size)) return false;
-        ze_graph_desc_t desc{ZE_STRUCTURE_TYPE_GRAPH_DESC, nullptr, ZE_GRAPH_FORMAT_NATIVE, static_cast<size_t>(size), data.get(), ""};
-        if (api->pfnCreate(ctx, dev, &desc, &graph) != ZE_RESULT_SUCCESS) {
-            if (graph) api->pfnDestroy(graph);
-            graph = nullptr;
-            return false;
-        }
+        if (!create_native(data.get(), static_cast<size_t>(size), graph)) return false;
         native_images.push_back(std::move(data));
         return true;
     }
@@ -329,11 +365,20 @@ struct NpuDflash2::Impl {
         return result;
     }
     void execute_block() {
+        static const bool detailed = std::getenv("STRATA_TOKEN_PHASE_DETAIL") != nullptr;
+        using Clock = std::chrono::steady_clock;
         const auto commands = block_turbo ? create_list(true) : list;
         try {
             for (size_t i = 1; i <= block_graphs; ++i) {
+                const auto start = detailed ? Clock::now() : Clock::time_point{};
                 check(api->pfnAppendGraphExecute(commands, graphs[i], nullptr, nullptr, 0, nullptr), "execute block");
+                const auto submitted = detailed ? Clock::now() : Clock::time_point{};
                 check(ze.zeCommandListHostSynchronize(commands, UINT64_MAX), "synchronize block");
+                if (detailed) {
+                    const auto completed = Clock::now();
+                    trace_phase("block_submit", start, submitted);
+                    trace_phase("block_fence", submitted, completed);
+                }
             }
         } catch (...) {
             if (block_turbo) ze.zeCommandListDestroy(commands);
