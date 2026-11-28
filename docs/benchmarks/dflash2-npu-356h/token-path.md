@@ -1,5 +1,7 @@
 # Time to a confirmed token on Core Ultra 7 356H
 
+The follow-up isolates the Korean and Python windows with identical expert payload, times the proposal separately, and compares CPU module clocks and memory-controller traffic after actual NPU work and a matched idle interval. [CPU and memory study](cpu-memory.md).
+
 The previous 512-slot study measured a 19.2 ms standalone NPU candidate block and 2.16 output tokens/s, against 3.07 tokens/s for GPU DFlash2. This follow-up times the whole path through the target verifier on the same 356H, Intel AI Boost and RTX 5070 Laptop. In each arm the target uses Strata's GPU, CPU expert pool and SSD-backed expert pack. Only the draft backbone moves between GPU and NPU. [Earlier measurements](fusion.md).
 
 ## Where the slow run spent its time
