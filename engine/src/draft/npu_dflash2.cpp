@@ -1,7 +1,13 @@
 #include "strata/draft/npu_dflash2.hpp"
 #include "strata/quant/fp16.hpp"
+#ifdef STRATA_NPU_BLOCK_CONTROL
+#include "npu_block_control.hpp"
+#endif
 #include <ze_api.h>
 #include <ze_graph_ext.h>
+#if __has_include(<ze_command_queue_npu_ext.h>)
+#include <ze_command_queue_npu_ext.h>
+#endif
 #include <nlohmann/json.hpp>
 extern "C" {
 #include <hash/sha256/sha256.h>
@@ -98,6 +104,7 @@ struct Loader {
     ZE_FN(zeInit);
     ZE_FN(zeDriverGet);
     ZE_FN(zeDriverGetProperties);
+    ZE_FN(zeDriverGetExtensionProperties);
     ZE_FN(zeDeviceGet);
     ZE_FN(zeDeviceGetProperties);
     ZE_FN(zeDriverGetExtensionFunctionAddress);
@@ -120,6 +127,8 @@ struct NpuDflash2::Impl {
     ze_device_handle_t dev = nullptr;
     ze_context_handle_t ctx = nullptr;
     ze_command_list_handle_t list = nullptr;
+    uint32_t queue_ordinal = 0;
+    bool block_turbo = false;
     ze_graph_dditable_ext_t* api = nullptr;
     ze_device_graph_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES};
     std::string cache_device;
@@ -136,6 +145,9 @@ struct NpuDflash2::Impl {
     uint16_t *cosine = nullptr, *sine = nullptr, *mask = nullptr, *updates = nullptr;
     std::array<uint16_t*, 10> cache{};
     std::vector<int64_t> tags;
+#ifdef STRATA_NPU_BLOCK_CONTROL
+    NpuBlockControl control;
+#endif
     std::array<double, 64> frequency;
     fs::path trace_dir;
     std::ofstream trace;
@@ -194,9 +206,26 @@ struct NpuDflash2::Impl {
         check(ze.zeDeviceGetCommandQueueGroupProperties(dev, &count, groups.data()), "queues");
         auto it = std::find_if(groups.begin(), groups.end(), [](const auto& g) { return g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE; });
         if (it == groups.end()) throw std::runtime_error("Intel NPU has no compute queue");
-        ze_command_queue_desc_t q{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
-        q.ordinal = static_cast<uint32_t>(it - groups.begin());
-        check(ze.zeCommandListCreateImmediate(ctx, dev, &q, &list), "immediate command list");
+        queue_ordinal = static_cast<uint32_t>(it - groups.begin());
+        const char* turbo = std::getenv("STRATA_DF2_NPU_TURBO");
+        block_turbo = turbo && std::strcmp(turbo, "block") == 0;
+        const bool queue_turbo = turbo && std::strcmp(turbo, "1") == 0;
+        if (block_turbo || queue_turbo) {
+#ifdef ZE_COMMAND_QUEUE_NPU_EXT_NAME
+            uint32_t count = 0;
+            check(ze.zeDriverGetExtensionProperties(driver, &count, nullptr), "queue extensions");
+            std::vector<ze_driver_extension_properties_t> extensions(count);
+            check(ze.zeDriverGetExtensionProperties(driver, &count, extensions.data()), "queue extension properties");
+            if (std::none_of(extensions.begin(), extensions.end(), [](const auto& ext) {
+                return std::strcmp(ext.name, ZE_COMMAND_QUEUE_NPU_EXT_NAME) == 0;
+            })) throw std::runtime_error("Intel NPU driver does not advertise queue turbo support");
+#else
+            throw std::runtime_error("Intel NPU turbo requires the Level Zero NPU command queue extension header");
+#endif
+        }
+        list = create_list(queue_turbo);
+        if (queue_turbo || block_turbo) std::fprintf(stderr, "strata dflash2: NPU turbo hint for %s\n",
+                                                      block_turbo ? "candidate blocks" : "the queue lifetime");
         std::fprintf(stderr, "strata dflash2: Intel NPU Level Zero graph compiler %u.%u\n",
                      props.compilerVersion.major, props.compilerVersion.minor);
     }
@@ -288,6 +317,30 @@ struct NpuDflash2::Impl {
         sync();
     }
     void sync() { check(ze.zeCommandListHostSynchronize(list, UINT64_MAX), "synchronize"); }
+    ze_command_list_handle_t create_list(bool turbo) {
+        ze_command_queue_desc_t q{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+        q.ordinal = queue_ordinal;
+#ifdef ZE_COMMAND_QUEUE_NPU_EXT_NAME
+        ze_command_queue_desc_npu_ext_t hint{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT, nullptr, true};
+        if (turbo) q.pNext = &hint;
+#endif
+        ze_command_list_handle_t result = nullptr;
+        check(ze.zeCommandListCreateImmediate(ctx, dev, &q, &result), "immediate command list");
+        return result;
+    }
+    void execute_block() {
+        const auto commands = block_turbo ? create_list(true) : list;
+        try {
+            for (size_t i = 1; i <= block_graphs; ++i) {
+                check(api->pfnAppendGraphExecute(commands, graphs[i], nullptr, nullptr, 0, nullptr), "execute block");
+                check(ze.zeCommandListHostSynchronize(commands, UINT64_MAX), "synchronize block");
+            }
+        } catch (...) {
+            if (block_turbo) ze.zeCommandListDestroy(commands);
+            throw;
+        }
+        if (block_turbo) check(ze.zeCommandListDestroy(commands), "release candidate turbo queue");
+    }
     void run(size_t id) {
         check(api->pfnAppendGraphExecute(list, graphs[id], nullptr, nullptr, 0, nullptr), "execute");
     }
@@ -321,6 +374,9 @@ struct NpuDflash2::Impl {
             if (!trace) throw std::runtime_error("cannot create NPU trace index");
         }
         open();
+#ifdef STRATA_NPU_BLOCK_CONTROL
+        control.load();
+#endif
         tags.assign(ring, -1);
         tap = buffer<float>(rows*12800);
         for (auto& x : hidden) x = buffer<float>(rows*2560);
@@ -349,6 +405,13 @@ struct NpuDflash2::Impl {
             block_graphs = 1;
             inputs["hidden"] = {hidden[0],rows*2560,fp};
             build(1, dir, "block", inputs, {hidden[1],rows*2560,fp});
+            const char* warm = std::getenv("STRATA_DF2_NPU_WARM_BLOCK");
+            if (warm && std::strcmp(warm, "1") == 0) {
+                const auto start = std::chrono::steady_clock::now();
+                execute_block();
+                std::fprintf(stderr, "strata dflash2: warmed fused NPU block in %.2f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count());
+            }
         }
     }
 };
@@ -400,10 +463,11 @@ const float* NpuDflash2::block(int64_t pos) {
         prefix = std::to_string(++s.record);
         s.trace_binary(prefix + "-embeddings.f32", s.hidden[0], rows*2560);
     }
-    for (size_t i = 1; i <= s.block_graphs; ++i) {
-        s.run(i);
-        s.sync();  // Each layer consumes the preceding layer's output buffer.
-    }
+#ifdef STRATA_NPU_BLOCK_CONTROL
+    s.control.run(pos, s.hidden[0], s.hidden[1], [&] { s.execute_block(); });
+#else
+    s.execute_block();
+#endif
     if (!std::all_of(s.hidden[1], s.hidden[1]+rows*2560, [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("Intel NPU returned non-finite DFlash2 hidden rows");
     if (s.trace.is_open()) {
