@@ -14,6 +14,17 @@ from pathlib import Path
 import numpy as np
 
 
+def fit_q2_groups(weights):
+    """Fit four signed levels (-3, -1, 1, 3) to each row of 32 FP32 weights."""
+    absolute = np.abs(weights)
+    scale = absolute.mean(axis=1, keepdims=True) * np.float32(0.5)
+    for _ in range(5):
+        level = np.where(absolute > 2 * scale, np.float32(3), np.float32(1))
+        scale = (absolute * level).sum(1, keepdims=True) / (level * level).sum(1, keepdims=True)
+    outer = (absolute > 2 * scale).astype("u1")
+    return np.where(np.signbit(weights), 1 - outer, 2 + outer), scale
+
+
 class Pack:
     def __init__(self, path, precision="fp16"):
         self.path = path
@@ -48,6 +59,23 @@ class Pack:
         # IR i4 packs adjacent signed elements in low/high nibble order.
         packed = codes[..., ::2] | (codes[..., 1::2] << 4)
         return (rows, cols // 32, 32), packed, scales
+
+    def q2_blocks(self, name):
+        if self.tensors[name][0] != "q4_0":
+            raise ValueError("--weights int2 requires a Q4_0 backbone pack")
+        weights = self.weight(name)
+        rows, cols = weights.shape
+        groups = weights.reshape(-1, 32)
+        packed = np.empty((len(groups), 8), dtype="u1")
+        scales = np.empty((len(groups), 1), dtype="<f2")
+        shifts = np.array([0, 2, 4, 6], dtype="u1")
+        for start in range(0, len(groups), 8192):
+            batch = slice(start, start + 8192)
+            w = groups[batch].astype("f4")
+            codes, scale = fit_q2_groups(w)
+            packed[batch] = np.bitwise_or.reduce(codes.reshape(-1, 8, 4) << shifts, axis=2)
+            scales[batch] = scale
+        return (rows, cols), packed, scales.reshape(rows, cols // 32, 1)
 
     def weight(self, name, precision="<f2", indices=None):
         dtype, rows, cols, offset, size = self.tensors[name]
@@ -90,7 +118,7 @@ class IR:
 
     def port(self, parent, index, shape, dtype):
         port = ET.SubElement(parent, "port", id=str(index),
-                             precision={"f16": "FP16", "f32": "FP32", "i64": "I64", "i4": "I4"}[dtype])
+                             precision={"f16": "FP16", "f32": "FP32", "i64": "I64", "i4": "I4", "u2": "U2"}[dtype])
         for dim in shape:
             ET.SubElement(port, "dim").text = str(dim)
         return port
@@ -169,6 +197,19 @@ class Backbone:
 
     def linear(self, x, name, divisor=1):
         name += ".weight"
+        if self.pack.precision == "int2":
+            shape, data, scales = self.pack.q2_blocks(name)
+            g = self.g
+            offset = g.weights.tell()
+            g.weights.write(data.tobytes())
+            # Driver 8.3 requires the flat matrix to be converted before grouping.
+            # A rank-three U2 constant produced non-finite matmul outputs on 356H.
+            codes = g.op("Const", [], shape, {"element_type": "u2", "shape": ",".join(map(str, shape)),
+                                             "offset": offset, "size": data.nbytes}, dtype="u2")
+            groups = g.view(g.cast(codes, "f16"), shape[0], shape[1] // 32, 32)
+            signed = g.binary("Subtract", groups, g.const(1.5))
+            w = g.binary("Multiply", signed, g.const(scales * np.float16(2 / divisor)))
+            return g.mm(x, g.view(w, *shape), transpose=True)
         if self.pack.precision == "int4":
             shape, data, scales = self.pack.q4_blocks(name)
             g = self.g
@@ -317,7 +358,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--weights", choices=("fp16", "int4"), default="fp16")
+    parser.add_argument("--weights", choices=("fp16", "int4", "int2"), default="fp16")
     parser.add_argument("--layout", choices=("split", "fused"), default="split")
     parser.add_argument("--context-capacity", type=int, default=2064,
                         help="committed KV slots; a smaller fused graph requires --max-context at or below this size")

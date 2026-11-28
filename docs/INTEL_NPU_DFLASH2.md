@@ -26,11 +26,14 @@ python terminal/tools/dflash2/export_npu.py drafter.pack df2-fp16
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-int4 --weights int4
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-fused --layout fused
 python terminal/tools/dflash2/export_npu.py drafter.pack df2-512 --layout fused --context-capacity 512
+python terminal/tools/dflash2/export_npu.py drafter.pack df2-512-int2 --layout fused --context-capacity 512 --weights int2
 ```
 
 The default export writes separate graphs for the context projection and each of the five candidate layers. The fused layout writes two XML/BIN pairs. All five candidate layers share one graph and keep their intermediate hidden rows on the NPU. Select either directory with the same engine flag. Both layouts record the DF2P SHA-256 in the manifest. Use the same pack for export and for inference. INT4 retains the Q4_0 matrix codes with group scales and requires a Q4_0 backbone. The GPU reads the selector from the original pack. SYCL requires its regular bf16-selector pack and a separate export made from that pack.
 
 ## Run
+
+The experimental INT2 export requantizes the drafter's Q4_0 projection matrices to four signed levels per 32 weights. It stores four codes per byte and a FP16 group scale. The Intel driver compiles the U2 constants and FP16 arithmetic. On the 356H the exported weights were 150 MiB and the compiled graph cache was 972 MiB. The GPU selector keeps the original pack. Use this option to test the size and acceptance trade-off.
 
 For a service configured with `--max-context 512`, the 512-slot export reduces the number of padded keys and values in attention. Every visible token fits within those slots. Startup checks the requested context limit. Use the full 2,064-slot export for longer sessions and sliding-window decoding.
 

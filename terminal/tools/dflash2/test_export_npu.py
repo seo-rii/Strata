@@ -47,6 +47,19 @@ def test_failed_export_leaves_no_partial_model(tmp_path, monkeypatch):
     assert (target / "manifest.json").read_text() == "existing"
 
 
+def test_q2_groups_and_packed_order(tmp_path):
+    groups = np.tile(np.array([-3, -1, 1, 3], "f4"), 8).reshape(1, 32)
+    codes, scales = export_npu.fit_q2_groups(np.vstack([groups, groups * 0, groups * 8]))
+    np.testing.assert_array_equal((2 * codes.astype("f4") - 3) * scales, np.vstack([groups, groups * 0, groups * 8]))
+    pack = export_npu.Pack(sample_pack(tmp_path))
+    shape, data, scales = pack.q2_blocks("sample")
+    assert shape == (1, 32) and data.nbytes == 8 and scales.nbytes == 2
+    decoded = (data[..., None] >> np.array([0, 2, 4, 6], "u1")) & 3
+    expected, original_scale = export_npu.fit_q2_groups(pack.weight("sample").astype("f4"))
+    np.testing.assert_array_equal(decoded.reshape(shape), expected)
+    np.testing.assert_array_equal(scales.reshape(1, 1), original_scale.astype("f2"))
+
+
 @pytest.mark.parametrize(("layout", "capacity"), [("fused", 7), ("fused", 2065), ("split", 512)])
 def test_reject_invalid_capacity(tmp_path, layout, capacity):
     with pytest.raises(ValueError, match="capacity"):
