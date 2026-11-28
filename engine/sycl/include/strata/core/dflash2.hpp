@@ -102,6 +102,7 @@ private:
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, const uint8_t* xq, const float* xd);
     bool record_context(const float* taps, int n, std::string& err);
     bool record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    void record_head();
     bool record_block(std::string& err);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
