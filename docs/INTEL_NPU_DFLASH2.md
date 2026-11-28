@@ -4,6 +4,8 @@ This opt-in backend runs the DFlash2 context projection and five draft layers on
 
 The 356H and RTX 5070 Laptop GPU tests measured a 340 MiB reduction in drafter VRAM. FP16 was within the range of the GPU decode runs. [Measurements and parity results](benchmarks/dflash2-npu-356h/README.md).
 
+On the same machine a five-layer fused graph reduced isolated candidate latency. Matching the graph's attention capacity to a 512-token service reduced it further. Whole-engine throughput also depends on target verification. [Matched generation runs and device timings](benchmarks/dflash2-npu-356h/fusion.md).
+
 ## Build and export
 
 The C++ runtime calls the Intel graph extension through the system Level Zero loader. Install the Intel NPU driver and the usual Strata toolchain for the target GPU. The exporter uses Python 3.11+ and NumPy. Building, exporting and serving require no OpenVINO SDK or runtime. The direct-driver design draws on [inferzero's NPU experiment](https://github.com/rizagp/inferzero/blob/ebd3bb5fbe5229814b7816304ed61419de1ef67f/docs/npu-experiment.md).

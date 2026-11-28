@@ -1,5 +1,7 @@
 # Intel Core Ultra 7 356H and RTX 5070 Laptop GPU
 
+The follow-up experiment profiles the candidate block, fuses five layers, specializes attention to a 512-token service and measures packed two-bit weights. [Fused graph, precision and generation results](fusion.md).
+
 Measured on November 28, 2026 with the fork's CUDA engine 0.1.70, Windows build 26300.9711, Intel AI Boost driver 32.0.100.5540, graph compiler 8.3, CUDA 13.4 and NVIDIA driver 616.92. The machine had 31.4 GiB of usable RAM and the GPU reported 8,151 MiB. The target was the installed Flash-Next Coder IQ1_M.
 
 ## End-to-end decode
