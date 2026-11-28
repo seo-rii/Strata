@@ -107,6 +107,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--draft", choices=("on", "off"), metavar="on|off",
                    help="Inkling-2-Mini only: on asks for the DFlash 2 drafter by name, so the engine loads it even where it would leave it out to keep the whole model "
                         "on the card (the start then says nothing about it); off starts without it. Same as --set draft=on. The other models ignore it")
+    g.add_argument("--draft-device", choices=("gpu", "npu"), help="device for the DFlash2 backbone")
+    g.add_argument("--draft-npu-model", metavar="DIR", help="IR exported from the selected DFlash2 pack")
+    g.add_argument("--draft-offload", choices=("backbone",), help="run the DFlash2 layers and context on the NPU")
     g.add_argument("--draft-vocab", type=_choice("a draft vocabulary", S.DRAFT_VOCAB_MODES), metavar="cjk|en|cyrillic|fr|latin",
                    help="which tokens the drafter may guess: cjk (the default: with Chinese, Japanese and Korean), en (English and code), "
                         "cyrillic, fr or latin (each with English and code). Without it Strata picks from this computer's languages")
@@ -280,6 +283,23 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.mtp = a.mtp
     if a.drafting:
         s.drafting = a.drafting
+    device = getattr(a, "draft_device", None)
+    model = getattr(a, "draft_npu_model", None)
+    if device:
+        s.draft_device = device
+        if device == "gpu":
+            s.draft_npu_model = None
+    if model:
+        s.draft_npu_model = str(Path(model).expanduser().resolve())
+    if s.draft_device == "npu":
+        if s.drafting not in (None, "dflash2") or s.parallel not in (None, 1) or not s.draft_npu_model:
+            raise ValueError("Intel NPU requires --drafting dflash2, --parallel 1 and --draft-npu-model DIR")
+        if not (Path(s.draft_npu_model) / "manifest.json").is_file():
+            raise ValueError("The selected NPU model directory needs the exported manifest.json")
+        s.drafting = "dflash2"
+        s.parallel = 1
+    elif s.draft_npu_model or getattr(a, "draft_offload", None):
+        raise ValueError("--draft-npu-model and --draft-offload require --draft-device npu")
     if a.draft_vocab:
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
@@ -883,7 +903,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_device or a.draft_npu_model or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False

@@ -811,6 +811,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
+    if s.draft_device:
+        # A standing NPU choice survives a restart. Selecting GPU also clears
+        # the saved IR path, including one written by an earlier launch.
+        a_changes["--draft-device"] = "npu" if s.draft_device == "npu" else None
+        a_changes["--draft-npu-model"] = s.draft_npu_model if s.draft_device == "npu" else None
+        a_changes["--draft-offload"] = "backbone" if s.draft_device == "npu" else None
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
     if e_changes:
