@@ -643,6 +643,16 @@ void test_unbuffered_reads() {
     require(source.unbuffered(), "set_unbuffered succeeded but the source is not unbuffered");
     const int64_t batch[experts] = {0, 1, 2};
     source.prefetch(1, batch, experts);   // layer 1 in one batch: three adjacent blobs
+#if defined(_WIN32)
+    require(source.drop_mapping(why), "could not close the buffered view for decode: " + why);
+    {
+        FileExpertSource::DecodeScope decode;
+        // Unsorted, repeated IDs and a blob starting between physical sectors.
+        // The checks below compare every staged byte with the original file.
+        const int64_t cold[] = {2, 1, 1};
+        source.prefetch(0, cold, 3);
+    }
+#endif
     for (int64_t l = 0; l < layers; ++l)
         for (int64_t e = 0; e < experts; ++e) {
             const uint8_t* b = source.blob(l, e);

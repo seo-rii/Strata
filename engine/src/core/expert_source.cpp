@@ -2163,7 +2163,11 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
 constexpr uint64_t kStagePinFloor = 3ull << 30;   // RAM left available after a pinned stage buffer
 void FileExpertSource::StageBufFree::operator()(uint8_t* p) const noexcept {
     if (pinned) (void) cudaFreeHost(p);
+#ifdef _WIN32
+    else _aligned_free(p);
+#else
     else delete[] p;
+#endif
 }
 
 // A blob assembled from the three role slices.  The buffer of a (layer, expert) is reused for another only once
@@ -2216,7 +2220,11 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         if (want_pin) pin_err = cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
         const bool pinned = want_pin && pin_err == cudaSuccess && p != nullptr;
         if (!pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
+#ifdef _WIN32
+        uint8_t* raw = pinned ? (uint8_t*) p : static_cast<uint8_t*>(_aligned_malloc((size_t) stage_blob_, 4096));
+#else
         uint8_t* raw = pinned ? (uint8_t*) p : new (std::nothrow) uint8_t[(size_t) stage_blob_];
+#endif
         if (raw == nullptr) return false;
         stage_buf_.emplace_back(raw, StageBufFree{pinned});
         stage_idx_[raw] = stage_buf_.size() - 1;
@@ -2710,6 +2718,23 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
 
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (todo.empty()) return;
+#ifdef _WIN32
+    // Each staged destination is exclusively reserved until publication. The packed file
+    // stores a complete expert contiguously, so this decode batch can land in its final buffers.
+    static const bool packed_stage = [] {
+        const char* v = std::getenv("STRATA_PACKED_STAGE_IO");
+        return !v || std::atoi(v) != 0;
+    }();
+    if (packed_stage && tl_decode && unmapped_ && direct_.size() == 1 && role_ptr_.empty() && todo.size() <= 64) {
+        const auto start = std::chrono::steady_clock::now();
+        if (read_direct(todo.data(), todo.size(), true)) {
+            for (const Fill& f : todo) verify_blob(f.layer, f.e, f.dst);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count();
+            for (const Fill& f : todo) publish_stage(f.v, f.layer, true, us / todo.size());
+            return;
+        }
+    }
+#endif
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
@@ -3232,16 +3257,27 @@ bool FileExpertSource::map_view(std::string& why) {
 #endif
 }
 
-bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+bool FileExpertSource::read_direct(const Fill* fills, size_t n, bool into_stage) const {
+#if !defined(_WIN32)
+    (void) into_stage;
+#endif
 #if defined(_WIN32)
+    static const bool trace = std::getenv("STRATA_TOKEN_PATH_READS") != nullptr;
+    using Clock = std::chrono::steady_clock;
     // NTFS runs the unbuffered reads of a file one at a time while the file is mapped or cached anywhere (the engine
     // maps the GGUF shards for the token embedding and the PLE table): measured on a PCIe 5 drive, 512 KiB reads at
     // queue depth 48 make 10.4 GB/s on a file nobody maps and 3.4 GB/s on a mapped one, 8 MiB reads 8.6 GB/s.  So
     // windows less than kGap apart (the same role of nearby experts) are merged into requests of up to kMerge bytes.
     constexpr uint64_t kGap = 1ull << 20, kMerge = 32ull << 20;
-    const uint64_t kSector = direct_sector_ >= 4096 ? direct_sector_ : 4096ull;
+    uint64_t kSector = std::max<uint64_t>(4096, direct_sector_);
+    if (into_stage) {
+        FILE_STORAGE_INFO info{};
+        if (!GetFileInformationByHandleEx((HANDLE) direct_[0], FileStorageInfo, &info, sizeof(info)) || !info.LogicalBytesPerSector)
+            return false;
+        kSector = info.LogicalBytesPerSector;
+    }
     struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { HANDLE h; uint64_t a0, size, pos; };
+    struct Req { HANDLE h; uint64_t a0, size, pos; uint8_t* dst; };
     // this thread's aligned buffer and events, kept for its next batch
     struct Scratch {
         uint8_t* buf = nullptr;
@@ -3266,6 +3302,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
+            if (into_stage && (off != a0 || a1 - a0 != per || per > MAXDWORD ||
+                               reinterpret_cast<uintptr_t>(f.dst) % direct_sector_ != 0)) return false;
             sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
             continue;
         }
@@ -3290,7 +3328,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     int last_file = -1;
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
-        if (!sc.req.empty() && x.file == last_file) {
+        if (!into_stage && !sc.req.empty() && x.file == last_file) {
             Req& q = sc.req.back();
             const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
             if (x.a0 <= end + kGap && std::max(end, xend) - q.a0 <= kMerge) {
@@ -3303,8 +3341,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 continue;
             }
         }
-        sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, total});
-        total += x.size;
+        sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, total, into_stage ? x.dst : nullptr});
+        if (!into_stage) total += x.size;
         last_file = x.file;
         x.req = sc.req.size() - 1;
         x.in_req = 0;
@@ -3322,6 +3360,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     sc.ov.assign(sc.req.size(), OVERLAPPED{});
     // every request in flight before the first wait: the drive sees the whole batch as one queue
+    const auto io_start = trace ? Clock::now() : Clock::time_point{};
     size_t issued = 0;
     bool ok = true;
     for (size_t q = 0; q < sc.req.size(); ++q) {
@@ -3330,7 +3369,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         o.Offset = (DWORD) r.a0;
         o.OffsetHigh = (DWORD) (r.a0 >> 32);
         o.hEvent = sc.ev[q];
-        if (!ReadFile(r.h, sc.buf + r.pos, (DWORD) r.size, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
+        if (!ReadFile(r.h, r.dst ? r.dst : sc.buf + r.pos, (DWORD) r.size, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
             ok = false;
             break;
         }
@@ -3340,11 +3379,21 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     got.assign(sc.req.size(), 0);
     for (size_t q = 0; q < issued; ++q)
         if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
+    const auto io_end = trace ? Clock::now() : Clock::time_point{};
     if (!ok || issued < sc.req.size()) return false;
     for (const Window& x : sc.win) {
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if ((uint64_t) got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        if (!into_stage) std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+    }
+    if (trace) {
+        uint64_t bytes = 0;
+        for (DWORD amount : got) bytes += amount;
+        const auto scatter_end = Clock::now();
+        std::fprintf(stderr, "strata path read: final_buffer=%d bytes=%llu requests=%zu io_ms=%.4f scatter_ms=%.4f\n",
+                     into_stage ? 1 : 0, (unsigned long long)bytes, issued,
+                     std::chrono::duration<double, std::milli>(io_end-io_start).count(),
+                     std::chrono::duration<double, std::milli>(scatter_end-io_end).count());
     }
     return true;
 #elif defined(__linux__)
